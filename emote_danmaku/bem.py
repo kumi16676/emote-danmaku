@@ -179,6 +179,10 @@ def build_catalog(bem: Path, *, cookie: str = "", proxy: str = "",
                              limit=limit, timeout=timeout)
     if log:
         log(f"      表情包 {len(packages)} 个，逐个读取表情清单…")
+    if len(packages) > 400 and not query:
+        if log:
+            log(f"      注意：要扫 {len(packages)} 个包，可能要十几分钟。"
+                f"可先设 bem_query（如 \"小黄脸\"）只扫相关包。")
 
     catalog: dict[str, BemEmote] = {}
     for i, pkg in enumerate(packages, 1):
@@ -248,10 +252,111 @@ def _save_cache(path: Path, key: str, catalog: dict[str, BemEmote]) -> None:
         pass
 
 
+def _prefix_variants(tokens) -> list[str]:
+    """Guess the emote-package name from ``[包名_表情名]`` tokens.
+
+    Bilibili names a package ``请吃红小豆吧！`` while its emotes are
+    ``[请吃红小豆吧！_盯]``, so the part before the first underscore is usually
+    the package name.  Packages also exist with and without the trailing
+    punctuation (``请吃红小豆吧`` vs ``请吃红小豆吧！``), so both spellings are
+    returned, longest first — the longer one is the more specific match.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def push(text: str) -> None:
+        text = text.strip()
+        if len(text) >= 2 and text not in seen:
+            seen.add(text)
+            out.append(text)
+
+    raw: list[str] = []
+    for tok in tokens:
+        body = tok.strip().strip("[]")
+        if "_" not in body:
+            continue
+        head = body.split("_", 1)[0].strip()
+        if len(head) >= 2:
+            raw.append(head)
+
+    # exact prefix first
+    for head in raw:
+        push(head)
+    # then without trailing punctuation (full-width and half-width)
+    for head in raw:
+        push(head.rstrip("！!。.～~、,，?？:： "))
+    return out
+
+
+def cookie_from_biliup(path: Path | None = None) -> str:
+    """从 biliup 的 ``cookies.json`` 拼出 bem 需要的 Cookie 字符串。
+
+    biliup 的结构是::
+
+        {"cookie_info": {"cookies": [{"name": "SESSDATA", "value": "..."}, ...]},
+         "token_info": {...}, "sso": [...], "platform": "BiliTV"}
+
+    bem 要的是 ``SESSDATA=xxx; bili_jct=yyy; DedeUserID=zzz`` 这种串。
+    读不到就返回空串，由调用方决定是否报错。
+    """
+    import json
+
+    cands: list[Path] = []
+    if path:
+        cands.append(Path(path).expanduser())
+    env = os.environ.get("BILIUP_COOKIE", "").strip()
+    if env:
+        cands.append(Path(env).expanduser())
+    here = Path(__file__).resolve().parent.parent
+    cands += [here / "cookies.json", Path.home() / "cookies.json"]
+
+    for p in cands:
+        if not p.is_file():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        info = data.get("cookie_info") or {}
+        cks = info.get("cookies") or []
+        pairs = [f"{c.get('name')}={c.get('value')}" for c in cks
+                 if c.get("name") and c.get("value") is not None]
+        if pairs:
+            return "; ".join(pairs)
+    return ""
+
+
+def resolve_cookie(cfg: dict | None = None, *, explicit: str = "",
+                   biliup_path: Path | None = None) -> tuple[str, str]:
+    """决定用哪个 cookie，返回 ``(cookie 字符串, 来源说明)``。
+
+    优先级：
+
+    1. 显式传入（命令行 ``--cookie``）
+    2. config 里的 ``cookie`` 字段（旧方式，浏览器导出的串）
+    3. **biliup 的 cookies.json**（推荐，扫码登录得到的，最稳）
+
+    这样用户只要跑过一次 ``登录.bat``，bem 就自动可用。
+    """
+    if explicit.strip():
+        return explicit.strip(), "命令行"
+
+    cfg = cfg or {}
+    legacy = str(cfg.get("cookie") or "").strip()
+    if legacy:
+        return legacy, "config.cookie"
+
+    got = cookie_from_biliup(biliup_path)
+    if got:
+        return got, "biliup cookies.json"
+    return "", ""
+
+
 def fetch_missing(tokens, library, *, bem: Path | None = None, cookie: str = "",
                   proxy: str = "", query: str = "", limit: int = 0,
                   log=None, timeout: float = 120.0,
-                  max_age: float = 7 * 86400) -> FetchResult:
+                  max_age: float = 7 * 86400,
+                  full_scan: bool = False) -> FetchResult:
     """把 ``tokens`` 里本地缺失的表情从 B 站下载进表情库。
 
     ``tokens`` 是弹幕里出现的 ``[表情名]`` 列表。返回的 ``FetchResult``
@@ -277,9 +382,52 @@ def fetch_missing(tokens, library, *, bem: Path | None = None, cookie: str = "",
     path = find_bem(bem)
     if log:
         log(f"      本地缺失 {len(todo)} 个，正在查询 B 站表情库…")
-    catalog = build_catalog(path, cookie=cookie, proxy=proxy, query=query,
-                            limit=limit, log=log, timeout=timeout,
-                            max_age=max_age)
+
+    # B 站有七千多个表情包，全站扫描要十几分钟，所以按「便宜 → 昂贵」分三档找：
+    #
+    #   1. 名字前缀：``[请吃红小豆吧！_盯]`` 的包名就是 ``请吃红小豆吧！``，
+    #      直接拿前缀当 query 只扫几个包，几秒出结果；
+    #   2. 去掉全角/半角标点再试：包名常写成 ``请吃红小豆吧！``，而表情名可能
+    #      是 ``请吃红小豆吧``，两种变体都要试；
+    #   3. 以上都没命中才回退全站扫描（可用 bem_full_scan 关掉）。
+    catalog: dict[str, BemEmote] = {}
+
+    def absorb(query_text: str) -> int:
+        before = len(catalog)
+        try:
+            found = build_catalog(path, cookie=cookie, proxy=proxy,
+                                  query=query_text, limit=limit, log=None,
+                                  timeout=timeout, max_age=max_age)
+        except BemError:
+            return 0
+        for k, v in found.items():
+            catalog.setdefault(k, v)
+        return len(catalog) - before
+
+    if not query:
+        for variant in _prefix_variants(todo):
+            if all(t in catalog for t in todo):
+                break
+            gain = absorb(variant)
+            if log and gain:
+                log(f"      前缀「{variant}」命中 {gain} 个")
+    else:
+        absorb(query)
+
+    if log and catalog:
+        log(f"      定向查到 {len(catalog)} 个")
+
+    missing_after_guess = [t for t in todo if t not in catalog]
+    if missing_after_guess and (query or full_scan):
+        if log:
+            log(f"      还有 {len(missing_after_guess)} 个没命中，回退全站扫描…")
+        for k, v in build_catalog(path, cookie=cookie, proxy=proxy, query=query,
+                                  limit=limit, log=log, timeout=timeout,
+                                  max_age=max_age).items():
+            catalog.setdefault(k, v)
+    elif missing_after_guess and log:
+        log(f"      还有 {len(missing_after_guess)} 个前缀没命中（已跳过全站扫描）")
+
     if log:
         log(f"      B 站表情库共 {len(catalog)} 个")
 

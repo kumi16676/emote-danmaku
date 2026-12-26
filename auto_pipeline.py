@@ -71,6 +71,30 @@ def ass_filter(path: Path) -> str:
     return f"ass='{p}'"
 
 
+def _encoder_ok(ffmpeg: str, enc: str) -> bool:
+    """真正试编一帧；仅编译进去不代表这台机器能用。"""
+    probe = subprocess.run(
+        [ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "color=c=black:s=320x240:d=1:r=10",
+         "-c:v", enc, "-f", "null", "-"],
+        capture_output=True, text=True, errors="replace")
+    return probe.returncode == 0
+
+
+def _pick_encoder(ffmpeg: str, wanted: str) -> str:
+    """``auto`` 优先 HEVC：同画质约省一半码率；H.264 只作最后兜底。"""
+    wanted = (wanted or "auto").strip().lower()
+    if wanted not in ("", "auto"):
+        if _encoder_ok(ffmpeg, wanted):
+            return wanted
+        log(f"      编码器 {wanted} 不可用，改为自动选择")
+    for enc in ("hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265",
+                "h264_nvenc", "h264_qsv", "h264_amf", "libx264"):
+        if _encoder_ok(ffmpeg, enc):
+            return enc
+    return "libx264"
+
+
 def run_cmd(cmd: list[str], label: str = "") -> None:
     if label:
         log(f"  $ {label}")
@@ -304,8 +328,7 @@ def cmd_run(args) -> int:
     doc = read_ass(ass_plain)
     doc, stats = transform(doc, lib, TextMetrics(args.font_dir),
                            RenderOptions(height_ratio=args.emote_scale,
-                                         baseline_drop=args.baseline_drop,
-                                         slot_pad=args.slot_pad,
+                                         side_bearing=args.gap_tweak,
                                          max_colors=args.max_colors,
                                          tolerance=args.tolerance))
     ass_emote = work / f"{stem}.emote.ass"
@@ -344,10 +367,15 @@ def cmd_run(args) -> int:
         out = Path(args.output)
         out.parent.mkdir(parents=True, exist_ok=True)
     log(f"[4/4] 压制：{video.name} -> {out.name}")
+    encoder = _pick_encoder(ffmpeg, args.vcodec)
+    log(f"      编码器 {encoder}")
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
            "-vf", ass_filter(ass_emote),
-           "-c:v", args.vcodec, "-preset", args.preset, "-crf", str(args.crf),
-           "-c:a", "copy"]
+           "-c:v", encoder, "-preset", args.preset, "-crf", str(args.crf)]
+    if encoder.startswith("hevc") or encoder == "libx265":
+        # ``hev1`` (the MP4 default) is rejected by QuickTime and some TV boxes
+        cmd += ["-tag:v", "hvc1"]
+    cmd += ["-c:a", "copy"]
     if args.extra:
         cmd += args.extra.split()
     cmd.append(str(out))
@@ -409,14 +437,17 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--scroll-time", type=float, default=12.0)
     run.add_argument("--fixed-time", type=float, default=5.0)
     run.add_argument("--emote-scale", type=float, default=1.30)
-    run.add_argument("--baseline-drop", type=float, default=0.10)
-    run.add_argument("--slot-pad", type=float, default=1.04)
+    run.add_argument("--gap-tweak", type=float, default=0.0,
+                     help="表情与左侧文字的贴合微调，越大贴得越紧（默认 0.0）")
     run.add_argument("--max-colors", type=int, default=10)
     run.add_argument("--tolerance", type=float, default=0.5)
     run.add_argument("--font-dir")
-    run.add_argument("--vcodec", default="libx264")
+    run.add_argument("--vcodec", default="auto",
+                     help="auto=优先 HEVC（hevc_nvenc→qsv→amf→libx265），"
+                          "也可强制 libx265 / hevc_nvenc / libx264 等")
     run.add_argument("--preset", default="medium")
-    run.add_argument("--crf", type=int, default=20)
+    run.add_argument("--crf", type=int, default=20,
+                     help="画质，越小越清晰（HEVC 建议 22~26）")
     run.add_argument("--extra", help="附加 ffmpeg 参数")
     run.set_defaults(func=cmd_run)
     return p

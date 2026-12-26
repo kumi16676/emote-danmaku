@@ -198,6 +198,7 @@ def cmd_library_bem(args) -> int:
             tokens, lib, bem=args.bem or None, cookie=cookie,
             proxy=args.proxy or "", query=args.query or "", limit=args.limit,
             log=print, max_age=0 if args.refresh else 7 * 86400,
+            full_scan=args.full_scan,
         )
     except BemError as exc:
         print(f"错误：{exc}", file=sys.stderr)
@@ -349,8 +350,11 @@ def cmd_burn(args) -> int:
     out = Path(args.output) if args.output else video.with_name(video.stem + ".danmaku.mp4")
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(video),
            "-vf", _ass_filter(ass),
-           "-c:v", args.vcodec, "-preset", args.preset, "-crf", str(args.crf),
-           "-c:a", "copy"]
+           "-c:v", args.vcodec, "-preset", args.preset, "-crf", str(args.crf)]
+    if args.vcodec.startswith("hevc") or args.vcodec == "libx265":
+        # HEVC in MP4 defaults to ``hev1``, which QuickTime / some TV boxes reject
+        cmd += ["-tag:v", "hvc1"]
+    cmd += ["-c:a", "copy"]
     if args.extra:
         cmd += args.extra.split()
     cmd.append(str(out))
@@ -418,6 +422,8 @@ def build_parser() -> argparse.ArgumentParser:
     bem.add_argument("--limit", type=int, default=0, help="最多扫多少个表情包")
     bem.add_argument("--proxy", help="如 http://127.0.0.1:7890")
     bem.add_argument("--refresh", action="store_true", help="忽略缓存，重新扫描")
+    bem.add_argument("--full-scan", action="store_true",
+                     help="前缀没命中时回退全站扫描（七千多个包，很慢）")
     bem.set_defaults(func=cmd_library_bem)
 
     prune = libsub.add_parser("prune", help="清理缓存")
@@ -452,9 +458,12 @@ def build_parser() -> argparse.ArgumentParser:
     burn.add_argument("ass")
     burn.add_argument("-o", "--output")
     burn.add_argument("--ffmpeg")
-    burn.add_argument("--vcodec", default="libx264")
-    burn.add_argument("--preset", default="medium")
-    burn.add_argument("--crf", type=int, default=20)
+    burn.add_argument("--vcodec", default="libx265",
+                      help="视频编码器（默认 libx265 即 H.265；"
+                           "N 卡可写 hevc_nvenc，或退回 libx264）")
+    burn.add_argument("--preset", default="medium", help="编码速度档位")
+    burn.add_argument("--crf", type=int, default=23,
+                      help="画质，越小越清晰（H.265 建议 22~26）")
     burn.add_argument("--extra", help="附加给 ffmpeg 的参数（引号包裹）")
     burn.set_defaults(func=cmd_burn)
     return p

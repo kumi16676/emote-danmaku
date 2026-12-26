@@ -443,5 +443,102 @@ class TestBemBridge(TempDirTest):
         self.assertEqual(r.total, 4)
 
 
+
+    def test_prefix_variants_strip_punctuation(self):
+        """``[请吃红小豆吧！_盯]`` must also try the no-punctuation package name."""
+        bem = self._module()
+        v = bem._prefix_variants(["[请吃红小豆吧！_盯]"])
+        self.assertIn("请吃红小豆吧！", v)
+        self.assertIn("请吃红小豆吧", v)
+        # the specific spelling comes first
+        self.assertLess(v.index("请吃红小豆吧！"), v.index("请吃红小豆吧"))
+
+    def test_prefix_variants_are_unique_and_ordered(self):
+        bem = self._module()
+        v = bem._prefix_variants([
+            "[请吃红小豆吧！_盯]", "[请吃红小豆吧！_好难]", "[未定事件簿_打call]",
+        ])
+        self.assertEqual(len(v), len(set(v)), "variants must be de-duplicated")
+        self.assertIn("未定事件簿", v)
+
+    def test_prefix_variants_ignore_tokens_without_underscore(self):
+        bem = self._module()
+        self.assertEqual(bem._prefix_variants(["[妙啊]", "[doge]"]), [])
+
+    def test_prefix_variants_ignore_short_prefix(self):
+        """A one-character prefix is too generic to search by."""
+        bem = self._module()
+        self.assertEqual(bem._prefix_variants(["[x_表情]"]), [])
+
+    def test_fetch_missing_does_not_scan_when_library_has_all(self):
+        """Nothing missing -> bem is never launched (no full scan)."""
+        bem = self._module()
+        lib = make_library(self.tmp)
+        res = bem.fetch_missing(["[妙啊]"], lib, bem=self.tmp / "nope.py",
+                                full_scan=True)
+        self.assertEqual(len(res.existed), 1)
+
+
+# --------------------------------------------------------------------------
+# DanmakuFactory argument mapping
+# --------------------------------------------------------------------------
+
+class TestDfArgs(unittest.TestCase):
+    def _args(self, **cfg):
+        import run_from_config as R
+        base = {"resolution": [1920, 1080], "fontSizeStrict": True}
+        base.update(cfg)
+        return R.df_args(base, "1920x1080")
+
+    def test_margins_are_forwarded(self):
+        """--top-margin / --bottom-margin must reach DanmakuFactory."""
+        a = self._args(topMargin=10, bottomMargin=20)
+        self.assertIn("--top-margin", a)
+        self.assertEqual(a[a.index("--top-margin") + 1], "10")
+        self.assertIn("--bottom-margin", a)
+        self.assertEqual(a[a.index("--bottom-margin") + 1], "20")
+
+    def test_margins_omitted_when_empty(self):
+        a = self._args()
+        self.assertNotIn("--top-margin", a)
+        self.assertNotIn("--bottom-margin", a)
+
+    def test_every_documented_option_maps(self):
+        """Every DanmakuFactory option the config exposes must be emitted."""
+        a = self._args(
+            fontname="Microsoft YaHei", fontsize=40, scrolltime=10.0,
+            fixtime=5.0, density=0, lineSpacing=0, topMargin=0, bottomMargin=0,
+            opacity=180, outline=2.0, outlineBlur=0, outlineOpacity=255,
+            shadow=1.0, displayarea=1, scrollarea=0.75, msgboxFontSize=22,
+            msgboxDuration=8.0, giftMinPrice=10.0, bold=True,
+            showUsernames=True, showMsgbox=True, saveBlocked=True,
+            blacklistRegex=False, msgboxSize=[380, 650], msgboxPos=[50, 60],
+            blockmode=["REPEAT"],
+        )
+        for flag in ("-N", "-S", "-s", "-f", "-d", "--line-spacing",
+                     "--top-margin", "--bottom-margin", "-O", "-L",
+                     "--outline-blur", "--outline-opacity", "-D",
+                     "--displayarea", "--scrollarea", "--msgboxfontsize",
+                     "--msgboxduration", "--giftminprice", "-B",
+                     "--showusernames", "--showmsgbox", "--saveblocked",
+                     "--blacklist-regex", "--msgboxsize", "--msgboxpos", "-b"):
+            self.assertIn(flag, a, f"missing {flag}")
+
+    def test_validity_switches_only_when_true(self):
+        self.assertIn("--font-size-strict", self._args(fontSizeStrict=True))
+        self.assertNotIn("--font-size-strict", self._args(fontSizeStrict=False))
+        self.assertIn("--force", self._args(force=True))
+        self.assertNotIn("--force", self._args())
+
+    def test_blockmode_joined_with_dash(self):
+        a = self._args(blockmode=["TOP", "BOTTOM"])
+        self.assertEqual(a[a.index("-b") + 1], "TOP-BOTTOM")
+
+    def test_pair_values_accept_list_and_string(self):
+        a = self._args(msgboxSize=[400, 800], msgboxPos="10x20")
+        self.assertEqual(a[a.index("--msgboxsize") + 1], "400x800")
+        self.assertEqual(a[a.index("--msgboxpos") + 1], "10x20")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

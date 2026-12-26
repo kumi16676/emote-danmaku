@@ -134,16 +134,47 @@ python -m emote_danmaku library bem "D:/录播/xxx.xml" --cookie "SESSDATA=...; 
 也可以在压制时自动触发：`config.json` 里 `bem_auto_fetch` 默认开启，
 发现未收录表情时会先尝试补下载，补完自动重新生成 ASS。
 
-首次扫描较慢（B 站有七千多个表情包），结果会缓存 7 天：
+**速度说明**：B 站共有七千多个表情包，全站扫描要十几分钟。程序按「便宜 → 昂贵」三档查找：
+
+1. **名字前缀**：`[请吃红小豆吧！_盯]` 的包名就是 `请吃红小豆吧！`，
+   直接拿前缀当查询词，只扫几个包，几秒出结果；
+2. **去标点变体**：包名有 `请吃红小豆吧！` 和 `请吃红小豆吧` 两种写法，会自动都试；
+3. **全站扫描**：只在 `bem_full_scan: true` 时才回退（默认关闭）。
+
+实测 3 个不同前缀共 5 个表情，**9 秒**完成，只扫 73 个包。结果缓存 7 天。
 
 | 参数 | 说明 |
 | --- | --- |
 | `--query 小黄脸` | 只在这些包里找，快很多；可多次使用 |
 | `--limit 100` | 最多扫多少个包 |
 | `--refresh` | 忽略缓存重新扫描 |
+| `--full-scan` | 前缀没命中时回退全站扫描（很慢） |
 | `--proxy http://127.0.0.1:7890` | 走代理 |
 
 缓存位置：`%LOCALAPPDATA%\emote-danmaku\bem_catalog.json`。
+
+### Cookie 怎么配
+
+`bem` 与 `library fetch` 都需要登录 Cookie（至少含 `SESSDATA`，`bem` 还需要 `bili_jct`）。
+三种放置方式，优先级从高到低：
+
+1. 命令行 `--cookie "SESSDATA=...; bili_jct=..."`
+2. 环境变量 `BILIBILI_COOKIE`
+3. 项目目录下的 `config.local.json`（**推荐**，见下）
+
+`config.local.json` 只需放要覆盖的键，程序会自动与 `config.json` 合并：
+
+```jsonc
+{
+  "python": "C:/Python311/python.exe",
+  "cookie": "SESSDATA=...; bili_jct=..."
+}
+```
+
+该文件已在 `.gitignore` 中，不会被提交。仓库里的 `config.json` 始终是干净模板。
+
+> `bem.py` 自己还有一份 Cookie 配置（`%APPDATA%\biliemoji-dd\cookie.txt`），
+> 可用 `python tools/bem.py cookie --save "SESSDATA=..."` 写入，供不带参数时使用。
 
 查看库里有什么：
 
@@ -187,7 +218,7 @@ python -m emote_danmaku convert danmaku.ass -o danmaku.emote.ass
 ```bash
 python -m emote_danmaku burn "D:/录播/xxx.flv" danmaku.emote.ass -o out.mp4
 # 等价于你自己敲：
-# ffmpeg -i xxx.flv -vf "ass='danmaku.emote.ass'" -c:v libx264 -preset medium -crf 20 -c:a copy out.mp4
+# ffmpeg -i xxx.flv -vf "ass='danmaku.emote.ass'" -c:v libx265 -crf 23 -tag:v hvc1 -c:a copy out.mp4
 ```
 
 想先看效果，不用压整段：
@@ -195,6 +226,69 @@ python -m emote_danmaku burn "D:/录播/xxx.flv" danmaku.emote.ass -o out.mp4
 ```bash
 python -m emote_danmaku preview danmaku.emote.ass -o frame.png --at 12.5
 ```
+
+### 投稿体积控制（自动切分）
+
+B 站单稿上限 **16GB**，几小时的高码率录播很容易超。`config.json` 里开启后，
+程序会在压制前先试压一小段估算全长体积，超限就自动切段：
+
+```jsonc
+"split": {
+  "enabled": true,       // 总开关，默认关闭
+  "mode": "size",        // "size" 按体积 / "duration" 按时长
+  "maxSize": "16GB",     // 单段上限
+  "safetyMargin": 0.95,  // 预留余量
+  "duration": 1800,      // mode=duration 时每段秒数
+  "probeSeconds": 30     // 估算试压秒数
+}
+```
+
+`mode: "duration"` 则跳过估算，直接按 `duration` 秒等分，适合固定每 30 分钟一段。
+
+**关键点：等时长 ≠ 等体积。** CRF/CQ 是恒定质量，画面复杂时码率会飙升。
+实测 102 秒切 5 段（每段 20.4 秒），大小从 18.3MB 到 24.1MB 不等。
+所以每段压完都会再量一次，超限的那段按比例拆两块重压，直到全部达标：
+
+```
+预计成片 77.4 MB（1:42）
+超过上限，自动切分为 5 段，每段约 0:20
+-> part01  19.6 MB
+-> part02  18.3 MB
+   24.1 MB 超过上限，拆成两段重压
+   -> part06  18.6 MB
+   -> part07   5.5 MB
+共 8 段，每段均低于 20.0 MB
+```
+
+切分后每段会生成时间轴平移的临时字幕，弹幕不会错位或丢失。
+
+### 关于编码格式（默认 H.265）
+
+本项目默认输出 **HEVC（H.265）**，因为同等画质下体积约为 H.264 的一半，长录播差别很明显。
+B 站网页端、手机 App、主流播放器都支持。
+
+实测（1080p60、含弹幕压制、60 秒片段）：
+
+| 编码器 | 体积 | 相对 H.264 | 速度 |
+| --- | --- | --- | --- |
+| `h264_nvenc` CQ23 | 63.2 MB | 100% | 3.3x |
+| `hevc_nvenc` CQ23 | 56.9 MB | 90% | 3.8x |
+| `hevc_nvenc` **CQ26** | **37.5 MB** | **59%** | 3.8x |
+
+与 H.264 逐像素差异平均仅 **1.5/255**，肉眼不可见。
+
+`config.json` 里 `encoder: "auto"` 的选择顺序：
+
+```
+hevc_nvenc → hevc_qsv → hevc_amf → libx265 → h264_nvenc → h264_qsv → h264_amf → libx264
+```
+
+即**优先显卡 HEVC，其次 CPU HEVC，H.264 只作最后兜底**。
+想强制用某种编码器，直接写名字（如 `"encoder": "libx265"`）；想回到 H.264 就写 `"h264_nvenc"`。
+
+`crf` 默认 **23**（HEVC 尺度）。HEVC 的 23 大约相当于 H.264 的 20，想更清晰可降到 20，想更小可升到 26。
+
+> 输出会自动带 `-tag:v hvc1`。HEVC 在 MP4 里默认用 `hev1` 标签，QuickTime 和部分电视盒子不认，`hvc1` 兼容性更好。
 
 ---
 
@@ -291,7 +385,17 @@ convert <danmaku.ass> [-o 输出.ass]
         [--font-dir DIR]         字体目录（默认 C:\Windows\Fonts）
 
 preview <danmaku.ass> [-o 图片] [--at 秒]
-burn    <视频> <danmaku.ass> [-o 输出] [--crf 20] [--preset medium] [--extra "..."]
+burn    <视频> <danmaku.ass> [-o 输出] [--crf 23] [--preset medium] [--extra "..."]
+```
+
+`auto_pipeline.py run` 的编码相关参数：
+
+```
+--vcodec auto          自动选（默认，优先 HEVC）
+          hevc_nvenc   指定编码器
+          libx265
+--crf 23               画质，越小越清晰
+--preset medium        CPU 速度档位（auto 映射为 NVENC 的 p1~p7）
 ```
 
 调参提示：
@@ -410,6 +514,8 @@ python examples/make_demo.py                # 生成 examples/out/demo.mp4 与�
 | `emote_danmaku/cli.py` | 命令行 |
 | `emote_danmaku/progress.py` | 压制进度显示 |
 | `run_from_config.py` | 读 `config.json`，串起「转 ASS → 注入表情 → 压制」 |
+| `shift_xml.py` | 弹幕 XML 时间戳整体偏移 / 截取片段（见 [说明](shift_xml说明.md)） |
+| `auto_upload.py` | 把压制好的视频自动投稿到 B 站（见 [说明](自动投稿说明.md)） |
 | `auto_pipeline.py` | 独立 CLI：`report / fetch / import / harvest / run` |
 
 欢迎提 Issue 和 PR。提交前请确保：

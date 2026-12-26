@@ -6,7 +6,6 @@
 *.ass
 !examples/out/*.ass
 2026*/
-D:/data/
 
 # examples 的产物随时可重建
 examples/out/
@@ -50,3 +49,24 @@ venv/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# ---- 第三方二进制：biliup CLI（95MB，请自行下载）----
+tools/biliup.exe
+tools/render-tools/
+tools/data/
+tools/ds_update.log
+cookies.json
+.biliup_done
+
+
+# 任何 cookie 备份都不入库
+cookies*.json
+cookies*.txt
+
+# ---- 脱敏 / 临时调试产物（别把真实信息带上公开仓库）----
+qrcode.png
+_min.py
+上传到
+_tool_dir.txt
+sanitize_rules.txt
+.local-secrets/
