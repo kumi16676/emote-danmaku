@@ -11,6 +11,9 @@ from emote_danmaku import upload as U
 
 
 class TestFormatLine(unittest.TestCase):
+    def setUp(self):
+        U._LAST_LINE_NAME = ""
+
     def fmt(self, line):
         return U._format_biliup_line(line)
 
@@ -30,13 +33,42 @@ class TestFormatLine(unittest.TestCase):
         self.assertIn("6 并发", out)
 
     def test_retry_translated(self):
-        """500 重试要翻译成看得懂的话。"""
+        """500 重试要翻译成看得懂的话，并保留状态码。"""
         out = self.fmt("2026-12-13 01:10:24  INFO biliup: Retry attempt #1. "
                        "Sleeping 2.32 before the next attempt. "
                        "HTTP status server error (500 Internal Error)")
         self.assertIn("服务端异常", out)
         self.assertIn("重试", out)
         self.assertIn("[01:10]", out)
+        self.assertIn("500", out)
+
+    def test_retry_preserves_part_and_line(self):
+        out = self.fmt(
+            "2026-12-13 01:10:24  INFO biliup: Retry attempt #2. "
+            "partNumber=7 line: bda2 HTTP status server error (502 Bad Gateway)")
+        self.assertIn("502", out)
+        self.assertIn("partNumber=7", out)
+        self.assertIn("bda2", out)
+
+    def test_error_preserves_timeout_and_context(self):
+        out = self.fmt(
+            "2026-12-13 01:10:24 ERROR biliup::uploader: "
+            "error sending request for url (https://upos.example/upload): "
+            "operation timed out partNumber=3 line: tx")
+        self.assertIn("✗", out)
+        self.assertIn("timed out", out)
+        self.assertIn("partNumber=3", out)
+        self.assertIn("tx", out)
+
+    def test_probe_line_remembers_current_line(self):
+        """探测行本身不刷屏，但要记住当前线路供后续错误行使用。"""
+        self.assertIsNone(self.fmt(
+            '2026-12-13 01:06:47  INFO biliup::uploader::line: '
+            'Line { os: Upos, line: "bda2", '
+            'probe_url: "//upos-cs-upcdnbda2.bilivideo.com/OK", cost: 12 }'))
+        out = self.fmt("2026-12-13 01:10:24  WARN biliup: Retry attempt #1. "
+                       "HTTP status server error (500 Internal Error)")
+        self.assertIn("bda2", out)
 
     def test_checkpoint_messages(self):
         self.assertIn("无断点记录",

@@ -1159,16 +1159,18 @@ def do_burn(cfg: dict, target: Path, force_upload: bool = False) -> int:
         # 把刚压出来的第一个文件当 hint：目录里可能有多天的录制，
         # 不指定的话 upload() 会投最早那天，而不是刚压的这天。
         hint = outputs[0] if outputs else None
+        live_tty = sys.stdout.isatty()
         if force_upload:
             log("")
             log("[投稿]（--upload 强制）")
             try:
-                upload(out.parent, cfg, hint=hint, log=log)
+                upload(out.parent, cfg, hint=hint, live_tty=live_tty, log=log)
             except UploadError as exc:
                 log(f"  [警告] 投稿失败：{exc}")
                 log("  视频已生成，可稍后单独跑 投稿.bat 重投。")
         else:
-            upload_after_burn(out.parent, cfg, hint=hint, log=log)
+            upload_after_burn(out.parent, cfg, hint=hint,
+                              live_tty=live_tty, log=log)
     return 0
 
 

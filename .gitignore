@@ -41,6 +41,8 @@ dist/
 venv/
 .pytest_cache/
 .test-tmp/
+.tmp/
+logs/
 
 # ---- 编辑器 / 系统 ----
 .vscode/

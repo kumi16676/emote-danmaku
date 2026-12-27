@@ -209,7 +209,9 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         result = upload(folder, cfg, dry_run=args.dry_run,
-                        force=args.force, hint=hint, log=log)
+                        force=args.force, hint=hint,
+                        live_tty=sys.stdout.isatty() and not args.quiet,
+                        log=log)
     except UploadError as exc:
         print(f"\n错误：{exc}", file=sys.stderr)
         return 2

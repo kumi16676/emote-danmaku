@@ -46,6 +46,32 @@ VALID_SUBMIT = ("app", "web", "b-cut-android")
 #: 视频扩展名（投稿只认这些）
 VIDEO_EXTS = (".mp4", ".flv", ".mkv", ".mov", ".ts", ".m4v")
 
+#: 项目根目录（未配置工作目录时的临时/日志回退位置）
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+#: 备用线路（按优先级兜底；优先使用 biliup 探测日志里的最佳线路）
+FALLBACK_LINES = ("bda2", "alia", "bda", "ws")
+
+#: 必须立即熔断、禁止重试的 B 站错误码
+FATAL_ERROR_MESSAGES = {
+    "21566": ("B 站限制投稿频率（code 21566）：投稿过于频繁。\n"
+              "请等待一段时间（通常几小时到一天）后再试，\n"
+              "期间不要反复重投，否则限制会延长。"),
+    "412": "B 站风控拦截（code 412），请检查网络环境或稍后再试。",
+    "601": "B 站账号异常（code 601），请检查账号状态或重新登录后再试。",
+    "-101": "B 站账号未登录或 Cookie 已失效（code -101），请重新登录后再试。",
+}
+
+_FATAL_CODE_PATTERNS = (
+    ("21566", re.compile(r"(?<![\d.])(21566)(?![\d.])")),
+    ("412", re.compile(r"(?<![\d.])(412)(?![\d.])")),
+    ("601", re.compile(r"(?<![\d.])(601)(?![\d.])")),
+    ("-101", re.compile(r"(?<![\d])-101(?![\d.])")),
+)
+
+#: 最近一次从 biliup 探测行里看到的线路名（用于重试/错误行补充上下文）
+_LAST_LINE_NAME = ""
+
 
 class UploadError(RuntimeError):
     """投稿过程中的可预期错误（缺工具、缺 cookie、命令失败等）。"""
@@ -83,6 +109,12 @@ class UploadOptions:
     retry: int = 3
     #: 每次重试前等待的秒数，会按次数递增
     retry_wait: float = 30.0
+    #: 投稿声明：1=自制，2=转载
+    copyright_: int = 1
+    #: 是否允许转载：0=允许，1=禁止
+    no_reprint: int = 0
+    #: Cookie 直投时的分片并发数
+    concurrency: int = 3
 
     @classmethod
     def from_config(cls, cfg: dict) -> "UploadOptions":
@@ -122,6 +154,9 @@ class UploadOptions:
             retry=int(raw.get("retry", 3) if raw.get("retry") is not None else 3),
             # 注意不能用 or 30：0 会被当成假值而变成 30
             retry_wait=float(raw["retryWait"]) if raw.get("retryWait") is not None else 30.0,
+            copyright_=int(raw["copyright"]) if raw.get("copyright") is not None else 1,
+            no_reprint=int(raw["noReprint"]) if raw.get("noReprint") is not None else 0,
+            concurrency=int(raw.get("concurrency") or 3),
         )
 
 
@@ -179,6 +214,69 @@ def find_cookies(explicit: str = "", near: Path | None = None) -> Path:
         "请先执行一次：  biliup login\n"
         "扫码登录后 cookies.json 会生成在当前目录，把它放到项目根目录即可。"
     )
+
+
+# --------------------------------------------------------------------------
+# 工作目录 / 临时目录 / 日志
+# --------------------------------------------------------------------------
+
+def _workspace_root(cfg: dict | None = None) -> Path | None:
+    """Return the configured workspace root, or ``None`` when not enabled."""
+    cfg = cfg or {}
+    ws = cfg.get("workspaceDir") or cfg.get("workspace") or cfg.get("workspace_dir")
+    if isinstance(ws, dict):
+        ws = ws.get("path") or ws.get("root")
+    if not (isinstance(ws, str) and ws.strip()):
+        ws = os.environ.get("EMOTE_WORKSPACE", "")
+    if isinstance(ws, str) and ws.strip():
+        p = Path(ws.strip()).expanduser()
+        return p if p.is_absolute() else (PROJECT_ROOT / p)
+    return None
+
+
+def _workspace_temp_root(cfg: dict | None = None) -> Path:
+    ws = _workspace_root(cfg)
+    if ws is not None:
+        return ws / ".emote-app" / "temp"
+    return PROJECT_ROOT / ".tmp"
+
+
+def biliup_temp_dir(cfg: dict | None = None) -> Path:
+    """Writable temp dir injected into biliup via TMP/TEMP/TMPDIR + cwd."""
+    return _workspace_temp_root(cfg) / "biliup"
+
+
+def biliup_log_dir(cfg: dict | None = None) -> Path:
+    ws = _workspace_root(cfg)
+    if ws is not None:
+        return ws / ".emote-app" / "logs"
+    return PROJECT_ROOT / "logs"
+
+
+def _cookie_checkpoint_dir(cfg: dict | None = None) -> Path:
+    return _workspace_temp_root(cfg) / "chunks"
+
+
+def _ensure_writable_dir(path: Path) -> Path:
+    """Create ``path`` and fail loudly if it is not writable."""
+    path = Path(path)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        probe = path / f".write_test_{os.getpid()}_{int(time.time() * 1000)}"
+        probe.write_bytes(b"")
+        probe.unlink(missing_ok=True)
+    except OSError as exc:
+        raise UploadError(f"临时目录不可写：{path}（{exc}）") from exc
+    return path
+
+
+def _biliup_env(tmp_dir: Path) -> dict[str, str]:
+    env = dict(os.environ)
+    env["TMP"] = str(tmp_dir)
+    env["TEMP"] = str(tmp_dir)
+    env["TMPDIR"] = str(tmp_dir)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
 
 # --------------------------------------------------------------------------
@@ -551,10 +649,13 @@ def write_marker(folder: Path, info: dict) -> Path:
 def build_command(biliup: Path, videos: list[Path], opts: UploadOptions,
                   title: str, cover: Path | None,
                   cookie: Path | None,
-                  dtime: int | None = None) -> list[str]:
+                  dtime: int | None = None,
+                  *, line: str | None = None,
+                  limit: int | None = None) -> list[str]:
     """拼出 ``biliup upload`` 的完整命令行。
 
-    参数顺序按官方文档排，``--line tx`` 是硬要求。
+    参数顺序按官方文档排，``--line tx`` 是硬要求。``line`` / ``limit``
+    可覆盖选项里的默认值，供外层渐进重试（降并发 / 切备用线）使用。
     """
     cmd = [str(biliup)]
     if cookie:
@@ -562,7 +663,8 @@ def build_command(biliup: Path, videos: list[Path], opts: UploadOptions,
         cmd += ["-u", str(cookie)]
     cmd += ["upload"]
 
-    cmd += ["--line", opts.line]           # 强制腾讯云专线，禁止自动测速
+    line_name = line or opts.line
+    cmd += ["--line", line_name]           # 默认强制腾讯云专线，禁止自动测速
     # biliup 1.3.8 的 --submit 只认 app / web / b-cut-android；
     # 老文档里的 client 已被移除，传了会直接报参数错误。
     submit = opts.submit if opts.submit in VALID_SUBMIT else "app"
@@ -580,8 +682,9 @@ def build_command(biliup: Path, videos: list[Path], opts: UploadOptions,
         cmd += ["--desc", opts.desc]
     if cover:
         cmd += ["--cover", str(cover)]
-    if opts.limit and opts.limit > 0:
-        cmd += ["--limit", str(opts.limit)]
+    lim = opts.limit if limit is None else limit
+    if lim and lim > 0:
+        cmd += ["--limit", str(lim)]
     if dtime:
         # 定时发布：10 位时间戳，必须比提交时间晚 4 小时以上
         cmd += ["--dtime", str(dtime)]
@@ -594,10 +697,11 @@ def build_command(biliup: Path, videos: list[Path], opts: UploadOptions,
 
 def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
            force: bool = False, hint: Path | None = None,
-           log=print) -> dict:
+           live_tty: bool = False, log=print) -> dict:
     """把 ``folder`` 里的视频投到 B 站，返回结果字典。
 
     幂等：已存在 ``.biliup_done`` 且不是 ``force`` 时直接返回 ``skipped``。
+    ``live_tty=True`` 时（仅 CLI 前台）直接继承终端以保留 biliup 原生进度条。
     """
     folder = Path(folder).resolve()
     opts = UploadOptions.from_config(cfg)
@@ -704,9 +808,10 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
         return upload_by_cookie(folder, cfg, videos, opts, title, cover,
                                 dtime, log=log)
 
+    global _LAST_LINE_NAME
+    _LAST_LINE_NAME = ""
     biliup = find_biliup((cfg.get("upload") or {}).get("biliupPath", ""))
     cookie = find_cookies(opts.cookie_file, near=folder)
-    cmd = build_command(biliup, videos, opts, title, cover, cookie, dtime)
 
     total = sum(v.stat().st_size for v in videos if v.exists())
     size_hint = f"{total / 1048576:.0f} MB" if total < 1024 ** 3 \
@@ -714,16 +819,47 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
     log(f"  正在上传… {size_hint}（线路 {opts.line}，多 P 会合成同一个稿件）")
     log("  " + "-" * 52)
 
+    # biliup writes checkpoints into TMP/TEMP and cwd; make sure all three
+    # point to a writable directory inside the workspace.
+    tmp_dir = _ensure_writable_dir(biliup_temp_dir(cfg))
+    env = _biliup_env(tmp_dir)
+    log_path = biliup_log_dir(cfg) / f"upload_{time.strftime('%Y%m%d_%H%M%S')}.log"
+    log(f"  临时目录：{tmp_dir}")
+    log(f"  原始日志：{log_path}")
+
     attempts = max(1, opts.retry + 1)
     code, out = 0, ""
+    attempt = 0
+    backup_line: str | None = None
+    used_line = opts.line
+    probe_log = ""
     for attempt in range(1, attempts + 1):
         if attempt > 1:
             wait = opts.retry_wait * (attempt - 1)
-            log(f"  {wait:.0f} 秒后开始第 {attempt} 次尝试…")
-            time.sleep(wait)
-            log(f"  第 {attempt}/{attempts} 次上传")
+            if wait > 0:
+                log(f"  {wait:.0f} 秒后开始第 {attempt} 次尝试…")
+                time.sleep(wait)
 
-        code, out = _run_streaming(cmd, log, total)
+        # Progressive retry: full concurrency on main line -> reduced
+        # concurrency on main line -> best probed backup line.
+        if attempt == 1:
+            line_name, limit = opts.line, (opts.limit or 6)
+        elif attempt == 2:
+            line_name, limit = opts.line, min(3, opts.limit or 6)
+        else:
+            if backup_line is None:
+                backup_line = _pick_backup_line(probe_log or out, opts.line)
+            line_name, limit = backup_line, 3
+        used_line = line_name
+
+        cmd = build_command(biliup, videos, opts, title, cover, cookie, dtime,
+                            line=line_name, limit=limit)
+        if attempt > 1:
+            log(f"  第 {attempt}/{attempts} 次上传（线路 {line_name}，并发 {limit}）")
+
+        code, out = _run_streaming(cmd, log, total, env=env, cwd=tmp_dir,
+                                   log_path=log_path, live_tty=live_tty)
+        probe_log = f"{probe_log}\n{out}" if probe_log else out
 
         ok, bv_found = _upload_looks_successful(out)
         if code == 0:
@@ -734,16 +870,12 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
                 f"{'（BV ' + bv_found + '）' if bv_found else ''}")
             log("  为避免重复投稿，不再重试。")
             break
-        # 频率限制 / 风控类错误：重试只会让限制更久，直接停
-        if "21566" in out or "投稿过于频繁" in out:
-            log("  ✗ B 站限制投稿频率（21566），重试无用，请稍后再投")
-            raise UploadError(
-                "B 站限制投稿频率（code 21566）：投稿过于频繁。\n"
-                "请等待一段时间（通常几小时到一天）后再试，\n"
-                "期间不要反复重投，否则限制会延长。")
-        if "412" in out and "请求被拦截" in out:
-            log("  ✗ 请求被风控拦截（412），重试无用")
-            raise UploadError("B 站风控拦截（412），请检查网络环境或稍后再试。")
+        # 频率限制 / 风控 / 登录失效：重试只会让限制更久，直接熔断
+        fatal = _detect_fatal_bilibili_error(out)
+        if fatal:
+            _, msg = fatal
+            log(f"  ✗ {msg.splitlines()[0]}")
+            raise UploadError(msg)
 
         if attempt < attempts:
             log(f"  ✗ 第 {attempt} 次上传失败（退出码 {code}）")
@@ -751,7 +883,7 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
             log(f"  ✗ 已重试 {opts.retry} 次仍失败")
 
     log("  " + "-" * 52)
-    ok, bv_checked = _upload_looks_successful(out)
+    ok, _bv_checked = _upload_looks_successful(out)
     if code != 0 and not ok:
         raise UploadError(
             f"biliup 上传失败（退出码 {code}，已尝试 {attempt} 次）：\n"
@@ -765,7 +897,7 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
         "title": title,
         "parts": len(videos),
         "files": [v.name for v in videos],
-        "line": opts.line,
+        "line": used_line,
         "dtime": dtime,
     }
     write_marker(folder, info)
@@ -778,16 +910,110 @@ def _upload_looks_successful(out: str) -> tuple[bool, str]:
 
     返回 ``(是否成功, BV 号)``。
 
-    这一步是重试的安全阀：biliup 有时已经投出去了、却在收尾阶段报错
-    （例如 checkpoint 写不进临时目录）。这时如果重试就会重复投稿。
+    只认 BV 号或明确的「投稿成功」文案；``All files uploaded`` 只说明分片
+    传完了，不代表 ``add/v3`` 提交成功，不能当作成功标志。
     """
+    out = out or ""
     bv = ""
     m = re.search(r"BV[0-9A-Za-z]{10}", out)
     if m:
         bv = m.group(0)
-    # 「APP接口投稿成功」是 biliup 提交成功的明确标志
-    submitted = "投稿成功" in out or "All files uploaded" in out
+    submitted = "投稿成功" in out
     return bool(bv or submitted), bv
+
+
+def _detect_fatal_bilibili_error(text: str) -> tuple[str, str] | None:
+    """Detect Bilibili error codes that must abort immediately (no retry)."""
+    if not text:
+        return None
+    if "投稿过于频繁" in text:
+        return "21566", FATAL_ERROR_MESSAGES["21566"]
+    for code, pattern in _FATAL_CODE_PATTERNS:
+        if pattern.search(text):
+            return code, FATAL_ERROR_MESSAGES[code]
+    return None
+
+
+def _extract_http_code(text: str) -> str:
+    m = re.search(r"HTTP(?:\s+status)?[^0-9]{0,24}\(\s*(\d{3})\b", text, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(?:code|status)\s*[:=]\s*(-?\d{3,5})\b", text, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(
+        r"\b([45]\d{2})\s+(?:Internal|Bad|Service|Gateway|Forbidden|Request|Too|Not|Error)",
+        text, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"\b(500|502|503|504|412|429|408)\b", text)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _extract_part_number(text: str) -> str:
+    m = re.search(r"partNumber\s*[=: ]\s*(\d+)", text, re.I)
+    if m:
+        return m.group(1)
+    m = re.search(r"\bpart\s*#?\s*(\d+)\b", text, re.I)
+    if m:
+        return m.group(1)
+    return ""
+
+
+def _extract_line_name(text: str) -> str:
+    m = re.search(r"(?:^|[\s,{(])line\s*[:=]\s*\"?([A-Za-z0-9_-]+)\"?", text, re.I)
+    if m:
+        return m.group(1).lower()
+    m = re.search(r"upcdn([a-z0-9]+)\.bilivideo\.com", text, re.I)
+    if m:
+        return m.group(1).lower()
+    return ""
+
+
+def _format_biliup_error(body: str) -> str:
+    """Keep HTTP status / partNumber / line name even for long error lines."""
+    text = re.sub(r"\s+", " ", body).strip()
+    code = _extract_http_code(text)
+    part = _extract_part_number(text)
+    line_name = _extract_line_name(text) or _LAST_LINE_NAME
+    summary = text if len(text) <= 180 else text[:177] + "…"
+    tags = []
+    if code and code not in summary:
+        tags.append(f"HTTP {code}")
+    if part and f"partNumber={part}" not in summary:
+        tags.append(f"partNumber={part}")
+    if line_name and line_name not in summary.lower():
+        tags.append(f"线路 {line_name}")
+    if tags:
+        summary += "（" + "，".join(tags) + "）"
+    return summary
+
+
+def _pick_backup_line(out: str, primary: str) -> str:
+    """Pick the best available backup line from biliup probe output."""
+    candidates: list[tuple[int, str]] = []
+    for m in re.finditer(r"Line\s*\{([^}]*)\}", out or ""):
+        block = m.group(1)
+        pm = re.search(r"probe_url:\s*\"([^\"]+)\"", block)
+        if not pm or "OK" not in pm.group(1):
+            continue
+        lm = re.search(r"(?:^|[\s,{])line\s*[:=]\s*\"?([A-Za-z0-9_-]+)\"?",
+                       block, re.I)
+        name = lm.group(1).lower() if lm else _extract_line_name(pm.group(1))
+        if not name or name == primary:
+            continue
+        cm = re.search(r"cost:\s*(\d+)", block)
+        cost = int(cm.group(1)) if cm else 0
+        candidates.append((cost, name))
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return candidates[0][1]
+    for name in FALLBACK_LINES:
+        if name != primary:
+            return name
+    return primary
 
 
 def _format_biliup_line(raw: str) -> str | None:
@@ -800,6 +1026,7 @@ def _format_biliup_line(raw: str) -> str | None:
 
     返回 ``None`` 表示这行不值得显示（纯噪音）。
     """
+    global _LAST_LINE_NAME
     line = raw.strip()
     if not line:
         return None
@@ -819,11 +1046,29 @@ def _format_biliup_line(raw: str) -> str | None:
     # 噪音过滤
     if "credential:" in target and "cookie" in body.lower():
         return None
-    if body.startswith("pre_upload:") or body.startswith("Line {"):
+    if body.startswith("Line {"):
+        line_name = _extract_line_name(body)
+        if line_name:
+            _LAST_LINE_NAME = line_name
+        return None
+    if body.startswith("pre_upload:"):
         return None
 
     if "Retry attempt" in body:
-        return f"  [{clock}] ⚠ 服务端异常，biliup 自动重试"
+        details = []
+        code = _extract_http_code(body)
+        if code:
+            details.append(f"HTTP {code}")
+        part = _extract_part_number(body)
+        if part:
+            details.append(f"partNumber={part}")
+        line_name = _extract_line_name(body) or _LAST_LINE_NAME
+        if line_name:
+            details.append(f"线路 {line_name}")
+        msg = "⚠ 服务端异常，biliup 自动重试"
+        if details:
+            msg += "（" + "，".join(details) + "）"
+        return f"  [{clock}] {msg}"
     if "concurrent futures" in body:
         n = re.search(r"(\d+)", body)
         return f"  [{clock}] 开始上传（{n.group(1) if n else '?'} 并发）"
@@ -844,56 +1089,92 @@ def _format_biliup_line(raw: str) -> str | None:
         return f"  [{clock}] ✓ 上传完成"
     if "failed to save checkpoint" in body.lower():
         # 临时目录不可写时会报这个，不影响投稿本身
-        return f"  [{clock}] 断点保存失败（不影响本次投稿）"
-    if "error" in body.lower() or "fail" in body.lower():
-        return f"  [{clock}] ✗ {body}"
+        return f"  [{clock}] 断点保存失败（不影响本次投稿；请检查临时目录权限）"
+    if ("error" in body.lower() or "fail" in body.lower()
+            or "timeout" in body.lower() or "timed out" in body.lower()):
+        return f"  [{clock}] ✗ {_format_biliup_error(body)}"
 
     return f"  [{clock}] {body}" if len(body) < 160 else None
 
 
-def _run_streaming(cmd: list[str], log, total_bytes: int = 0) -> tuple[int, str]:
+def _run_streaming(cmd: list[str], log, total_bytes: int = 0, *,
+                   env: dict[str, str] | None = None,
+                   cwd: str | Path | None = None,
+                   log_path: str | Path | None = None,
+                   live_tty: bool = False) -> tuple[int, str]:
     """跑 biliup，边跑边打印它的输出，并每 30 秒打一次心跳。
 
-    返回 ``(退出码, 完整输出)``。
-
-    为什么要这么做：biliup 本身不输出百分比进度，而且一个 12GB 的文件
-    可能传半小时。用 ``subprocess.run(capture_output=True)`` 会让终端
-    一片空白，用户无法判断是在传还是卡死了。
+    返回 ``(退出码, 完整输出)``。原始未过滤 stdout/stderr 会完整追加写入
+    ``log_path``；``live_tty=True`` 时直接继承终端以保留 biliup 原生动态
+    进度条（此时无法捕获输出，只能依赖退出码判断结果）。
     """
     import threading
     import time as _time
 
-    # biliup 输出是 UTF-8；显式声明，否则在 chcp 936 的控制台里会显示乱码
-    proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        text=True, encoding="utf-8", errors="replace", bufsize=1,
-        env=dict(os.environ, PYTHONIOENCODING="utf-8"),
-    )
+    run_env = dict(os.environ) if env is None else dict(env)
+    run_env.setdefault("PYTHONIOENCODING", "utf-8")
+    cwd_arg = str(cwd) if cwd else None
 
-    collected: list[str] = []
-    started = _time.time()
-    last_beat = [started]
-    stopped = threading.Event()
+    log_fh = None
+    if log_path:
+        lp = Path(log_path)
+        lp.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = lp.open("a", encoding="utf-8", errors="replace")
+        log_fh.write(
+            f"\n===== {_time.strftime('%Y-%m-%d %H:%M:%S')} cmd: "
+            f"{' '.join(str(c) for c in cmd)}\n")
+        log_fh.write(f"===== TMP={run_env.get('TMP', '')} cwd={cwd_arg or ''}\n")
+        log_fh.flush()
 
-    def heartbeat() -> None:
-        """每 30 秒提醒一次，让人知道没死。"""
-        while not stopped.wait(30):
-            mins = (_time.time() - started) / 60.0
-            log(f"  [{_time.strftime('%H:%M')}] 仍在上传… 已用时 {mins:.0f} 分钟")
-            last_beat[0] = _time.time()
-
-    beat = threading.Thread(target=heartbeat, daemon=True)
-    beat.start()
     try:
-        for raw in proc.stdout:              # type: ignore[union-attr]
-            collected.append(raw)
-            pretty = _format_biliup_line(raw)
-            if pretty:
-                log(pretty)
-        proc.wait()
+        if live_tty:
+            proc = subprocess.Popen(cmd, env=run_env, cwd=cwd_arg)
+            code = proc.wait()
+            if log_fh:
+                log_fh.write(f"===== exit code: {code}\n")
+                log_fh.flush()
+            return code or 0, ""
+
+        # biliup 输出是 UTF-8；显式声明，否则在 chcp 936 的控制台里会显示乱码
+        proc = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace", bufsize=1,
+            env=run_env, cwd=cwd_arg,
+        )
+
+        collected: list[str] = []
+        started = _time.time()
+        stopped = threading.Event()
+
+        def heartbeat() -> None:
+            """每 30 秒提醒一次，让人知道没死。"""
+            while not stopped.wait(30):
+                mins = (_time.time() - started) / 60.0
+                log(f"  [{_time.strftime('%H:%M')}] 仍在上传… 已用时 {mins:.0f} 分钟")
+
+        beat = threading.Thread(target=heartbeat, daemon=True)
+        beat.start()
+        try:
+            for raw in proc.stdout:              # type: ignore[union-attr]
+                collected.append(raw)
+                if log_fh:
+                    log_fh.write(raw)
+                    log_fh.flush()
+                pretty = _format_biliup_line(raw)
+                if pretty:
+                    log(pretty)
+            proc.wait()
+        finally:
+            stopped.set()
+            if proc.stdout is not None:
+                proc.stdout.close()
+        if log_fh:
+            log_fh.write(f"===== exit code: {proc.returncode}\n")
+            log_fh.flush()
+        return proc.returncode or 0, "".join(collected)
     finally:
-        stopped.set()
-    return proc.returncode or 0, "".join(collected)
+        if log_fh:
+            log_fh.close()
 
 
 def _resolve_cookie_text(cfg: dict) -> str:
@@ -925,7 +1206,8 @@ def _resolve_cookie_text(cfg: dict) -> str:
 
 def upload_by_cookie(folder: Path, cfg: dict, videos: list[Path],
                      opts: "UploadOptions", title: str, cover: Path | None,
-                     dtime: int | None, log=print) -> dict:
+                     dtime: int | None, log=print,
+                     *, on_progress=None, cancel_event=None) -> dict:
     """用浏览器 Cookie 直接投稿（不需要 access_token）。
 
     走 UPOS 链路：preupload → 分片上传 → 合并 → 提交稿件。
@@ -941,28 +1223,58 @@ def upload_by_cookie(folder: Path, cfg: dict, videos: list[Path],
     if not cookie:
         raise UploadError("没有可用的浏览器 Cookie")
 
-    client = cu.CookieClient(cookie, log=log)
+    upload_cfg = cfg.get("upload") or {}
+    insecure = bool(upload_cfg.get("insecureTls") or upload_cfg.get("insecure_tls"))
+    client = cu.CookieClient(cookie, log=log, insecure_tls=insecure)
+    concurrency = int(upload_cfg.get("concurrency") or opts.concurrency or 3)
+    checkpoint_dir = _cookie_checkpoint_dir(cfg)
     log(f"  投稿方式：Cookie 直投（{len(videos)} 个分P）")
     log("  " + "-" * 52)
 
     uploaded: list[dict] = []
-    for i, v in enumerate(videos, 1):
-        log(f"    [{i}/{len(videos)}] {v.name}")
-        uploaded.append(cu.upload_file(client, v, line=opts.line))
+    try:
+        for i, v in enumerate(videos, 1):
+            log(f"    [{i}/{len(videos)}] {v.name}")
+            uploaded.append(cu.upload_file(
+                client, v, line=opts.line,
+                concurrency=concurrency,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+                checkpoint_dir=checkpoint_dir))
 
-    log("  " + "-" * 52)
-    log("  正在提交稿件…")
+        log("  " + "-" * 52)
+        log("  正在提交稿件…")
 
-    cover_url = ""
-    if cover:
-        # Cookie 链路下封面需要先上传拿 URL，这里暂不支持，B 站会自动截帧
-        log("    （Cookie 直投暂不支持自定义封面，B 站会自动截帧）")
+        cover_url = ""
+        if cover:
+            try:
+                cover_url = cu.upload_cover(client, cover)
+                log(f"    封面已上传：{cover_url}")
+            except cu.CookieUploadFatalError:
+                raise
+            except cu.CookieUploadError as exc:
+                log(f"    [警告] 封面上传失败，B 站会自动截帧：{exc}")
 
-    data = cu.submit(
-        client, title, uploaded,
-        tid=opts.tid, tag=opts.tags, desc=opts.desc,
-        source=opts.source, cover=cover_url, dtime=dtime,
-        no_reprint=0, copyright_=1)
+        data = cu.submit(
+            client, title, uploaded,
+            tid=opts.tid, tag=opts.tags, desc=opts.desc,
+            source=opts.source, cover=cover_url, dtime=dtime,
+            no_reprint=opts.no_reprint, copyright_=opts.copyright_,
+            extra_fields=opts.extra_fields)
+    except cu.CookieUploadError as exc:
+        fatal_code = getattr(exc, "code", None)
+        if fatal_code is not None and str(fatal_code) in FATAL_ERROR_MESSAGES:
+            msg = FATAL_ERROR_MESSAGES[str(fatal_code)]
+            log(f"  ✗ {msg.splitlines()[0]}")
+            raise UploadError(msg) from exc
+        detected = _detect_fatal_bilibili_error(str(exc))
+        if detected:
+            _, msg = detected
+            log(f"  ✗ {msg.splitlines()[0]}")
+            raise UploadError(msg) from exc
+        if isinstance(exc, cu.CookieUploadCancelled):
+            raise UploadError("投稿已取消") from exc
+        raise UploadError(f"Cookie 投稿失败：{exc}") from exc
 
     bv = data.get("bvid") or ""
     info = {
@@ -982,7 +1294,7 @@ def upload_by_cookie(folder: Path, cfg: dict, videos: list[Path],
 
 
 def upload_after_burn(folder: Path, cfg: dict, *, hint: Path | None = None,
-                      log=print) -> dict | None:
+                      live_tty: bool = False, log=print) -> dict | None:
     """压制流程的收尾钩子：``upload.enabled`` 为真时才投。
 
     任何失败都只打印警告，不影响已经压制好的成品 —— 视频还在，
@@ -994,7 +1306,7 @@ def upload_after_burn(folder: Path, cfg: dict, *, hint: Path | None = None,
     log("")
     log("[投稿]")
     try:
-        return upload(folder, cfg, hint=hint, log=log)
+        return upload(folder, cfg, hint=hint, live_tty=live_tty, log=log)
     except UploadError as exc:
         log(f"  [警告] 自动投稿失败：{exc}")
         log("  视频已生成，可稍后手动重投。")
