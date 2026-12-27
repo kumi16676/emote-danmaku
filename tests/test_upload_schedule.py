@@ -157,6 +157,49 @@ class TestConfigDefaults(unittest.TestCase):
     def test_limit_default(self):
         self.assertEqual(U.UploadOptions.from_config({}).limit, 6)
 
+    def test_schedule_days_zero_preserved(self):
+        o = U.UploadOptions.from_config({"upload": {"scheduleDays": 0}})
+        self.assertEqual(o.schedule_days, 0)
+
+    def test_cover_at_zero_preserved(self):
+        o = U.UploadOptions.from_config({"upload": {"coverAt": 0}})
+        self.assertEqual(o.cover_at, 0.0)
+
+
+class TestDtimeValidation(unittest.TestCase):
+    def test_expired_dtime_falls_back_with_warning(self):
+        now = 1_800_000_000
+        logs = []
+        got = U.validate_dtime(now + 4 * 3600 + 300, now=now,
+                               log=logs.append)
+        self.assertIsNone(got)
+        self.assertTrue(any("警告" in x for x in logs))
+
+    def test_future_dtime_kept(self):
+        now = 1_800_000_000
+        target = now + 4 * 3600 + 301
+        self.assertEqual(U.validate_dtime(target, now=now), target)
+
+    def test_upload_dry_run_drops_expired_dtime(self):
+        import shutil
+        tmp = ROOT / ".test-tmp" / f"dtime_{id(self)}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        tmp.mkdir(parents=True, exist_ok=True)
+        try:
+            (tmp / "录制-1-20200101-100000-1-x_带表情.mp4").write_bytes(b"x")
+            logs = []
+            res = U.upload(
+                tmp,
+                {"upload": {"enabled": True, "method": "biliup",
+                            "scheduleHour": 10, "scheduleDays": 1},
+                 "workspaceDir": str(tmp / "ws")},
+                dry_run=True, force=True, log=logs.append)
+            self.assertIsNone(res["dtime"])
+            self.assertNotIn("--dtime", res["command"])
+            self.assertTrue(any("定时发布时间过早" in x for x in logs))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

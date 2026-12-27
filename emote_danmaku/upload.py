@@ -77,6 +77,25 @@ class UploadError(RuntimeError):
     """投稿过程中的可预期错误（缺工具、缺 cookie、命令失败等）。"""
 
 
+KEEP_VIDEO_MODES = ("keep", "move_done", "delete")
+
+
+def _parse_keep_video(value) -> str:
+    """Normalize ``keepVideo`` config (legacy bool or keep/move_done/delete)."""
+    if value is None:
+        return "keep"
+    if isinstance(value, bool):
+        return "keep" if value else "delete"
+    text = str(value).strip().lower()
+    if text in ("", "true", "1", "yes", "keep"):
+        return "keep"
+    if text in ("false", "0", "no", "delete", "remove"):
+        return "delete"
+    if text in ("move_done", "move-done", "movedone", "move", "done"):
+        return "move_done"
+    return "keep"
+
+
 @dataclass
 class UploadOptions:
     """从 ``config.json`` 的 ``upload`` 段读出来的设置。"""
@@ -93,8 +112,8 @@ class UploadOptions:
     extra_fields: dict = field(default_factory=dict)
     #: 传了就把 cookies.json 指到这个路径
     cookie_file: str = ""
-    #: 投稿后是否保留视频（False = 删掉，省空间）
-    keep_video: bool = True
+    #: 投稿后视频处理方式：keep=保留原文件；move_done=移入 done/；delete=删除
+    keep_video: str = "keep"
     #: 单视频最大并发数（biliup --limit）
     limit: int = 6
     #: 定时发布：按文件名里的日期 + 该时刻（小时）发布；None = 立即发布
@@ -143,14 +162,16 @@ class UploadOptions:
             submit=str(raw.get("submit", "app") or "app"),
             extra_fields=extra,
             cookie_file=str(raw.get("cookieFile", "") or ""),
-            keep_video=bool(raw.get("keepVideo", True)),
+            keep_video=_parse_keep_video(raw.get("keepVideo")),
             limit=int(raw.get("limit", 6) or 6),
             schedule_hour=(int(raw["scheduleHour"])
                            if raw.get("scheduleHour") not in (None, "", False)
                            else None),
-            schedule_days=int(raw.get("scheduleDays", 1) or 1),
+            schedule_days=(int(raw["scheduleDays"])
+                           if raw.get("scheduleDays") is not None else 1),
             cover_source=str(raw.get("coverSource", "firstframe") or "firstframe"),
-            cover_at=float(raw.get("coverAt", 1.0) or 1.0),
+            cover_at=(float(raw["coverAt"])
+                      if raw.get("coverAt") is not None else 1.0),
             retry=int(raw.get("retry", 3) if raw.get("retry") is not None else 3),
             # 注意不能用 or 30：0 会被当成假值而变成 30
             retry_wait=float(raw["retryWait"]) if raw.get("retryWait") is not None else 30.0,
@@ -295,12 +316,13 @@ def _part_index(path: Path) -> tuple:
     3. 文件名，保证结果稳定。
     """
     m = re.match(r"^录制-(\d+)-(\d{8})-(\d{6})-", path.stem)
-    rec_time = m.group(3) if m else ""
-
     pm = re.search(r"_part(\d+)", path.stem, re.I)
     part_no = int(pm.group(1)) if pm else 0
 
-    return (rec_time, part_no, path.name.lower())
+    if m:
+        rec_time = f"{m.group(2)}{m.group(3)}"
+        return (0, rec_time, part_no, path.name.lower())
+    return (1, "", part_no, path.name.lower())
 
 
 def collect_videos(folder: Path, pattern: str = "") -> list[Path]:
@@ -386,19 +408,12 @@ def _resolve_ffmpeg(explicit: str | Path | None = None) -> Path | None:
 def earliest_video(videos: list[Path]) -> Path:
     """同一天有多个文件时，取文件名里时间戳最早的那个。
 
-    文件名形如 ``录制-12345-20261211-231629-256-示例直播标题``，
-    第 3 段是日期、第 4 段是时分秒；没有时间戳的退回按名字排序。
+    排序键与 ``_part_index()`` 完全对齐：匹配录播格式的优先按
+    ``(0, 日期+时分秒, part 序号, 文件名)``，未匹配的排在其后。
     """
     if not videos:
         raise UploadError("没有视频可用于截取封面")
-
-    def key(v: Path) -> tuple:
-        m = re.match(r"^录制-\d+-(\d{8})-(\d{6})-", v.stem)
-        if m:
-            return (0, m.group(1), m.group(2), v.name.lower())
-        return (1, "", "", v.name.lower())
-
-    return sorted(videos, key=key)[0]
+    return sorted(videos, key=_part_index)[0]
 
 
 def session_key(video: Path) -> str:
@@ -475,10 +490,23 @@ def find_cover(folder: Path, explicit: str = "", video: Path | None = None) -> P
             return p
 
     if video is not None:
-        for ext in (".jpg", ".jpeg", ".png", ".webp"):
-            p = video.with_suffix(".cover" + ext)
-            if p.is_file():
-                return p
+        # 输出文件常带 _带表情 / _partNN 后缀，录播姬的封面却是按原始
+        # 文件名命名的，所以先剥离这些后缀再找 <原名>.cover.*
+        clean = video.stem
+        while True:
+            stripped = re.sub(r"(?:_part\d+|_带表情|_带弹幕)$", "", clean,
+                              flags=re.I)
+            if stripped == clean:
+                break
+            clean = stripped
+        stems = [clean] if clean and clean != video.stem else []
+        stems.append(video.stem)
+        for stem in stems:
+            base = video.with_name(stem)
+            for ext in (".jpg", ".jpeg", ".png", ".webp"):
+                p = base.with_suffix(".cover" + ext)
+                if p.is_file():
+                    return p
 
     for name in ("cover", "封面"):
         for ext in (".jpg", ".jpeg", ".png", ".webp"):
@@ -620,6 +648,19 @@ def schedule_timestamp(info: dict, hour: int, days: int = 1) -> int | None:
     return int(target.timestamp())
 
 
+def validate_dtime(dtime: int | None, *, now: float | None = None,
+                   log=print) -> int | None:
+    """Bilibili requires dtime > now + 4h; otherwise fall back to immediate."""
+    if not dtime:
+        return dtime
+    current = int(time.time() if now is None else now)
+    if int(dtime) <= current + 4 * 3600 + 300:
+        log(f"  [警告] 定时发布时间过早（dtime={dtime}，距现在不足 4 小时），"
+            "回退为立即发布")
+        return None
+    return int(dtime)
+
+
 # --------------------------------------------------------------------------
 # 幂等标记
 # --------------------------------------------------------------------------
@@ -635,11 +676,64 @@ def read_marker(folder: Path) -> dict | None:
 
 
 def write_marker(folder: Path, info: dict) -> Path:
+    """Write the idempotency marker, merging previously uploaded file names.
+
+    A folder may contain multiple days/sessions; uploading Day 2 must not
+    overwrite Day 1's ``files`` record, otherwise Day 1 gets re-uploaded.
+    """
     p = folder / DONE_MARKER
+    old = read_marker(folder)
+    old_files: set[str] = set()
+    if old and not old.get("corrupt"):
+        old_files = {str(x) for x in (old.get("files") or [])}
+    new_files = {str(x) for x in (info.get("files") or [])}
     payload = dict(info)
+    merged = sorted(old_files | new_files)
+    if merged:
+        payload["files"] = merged
     payload.setdefault("finished_at", time.strftime("%Y-%m-%d %H:%M:%S"))
     p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return p
+
+
+def finalize_uploaded_videos(folder: Path, videos: list[Path],
+                             opts: UploadOptions, log=print) -> list[Path]:
+    """Apply ``keepVideo`` after a successful upload.
+
+    ``keep`` leaves files alone; ``move_done`` moves them into ``done/``;
+    ``delete`` removes the uploaded videos.
+    """
+    mode = opts.keep_video if opts.keep_video in KEEP_VIDEO_MODES else "keep"
+    changed: list[Path] = []
+    if mode == "move_done":
+        done_dir = Path(folder) / "done"
+        try:
+            done_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log(f"  [警告] 创建 done/ 失败：{exc}")
+            return changed
+        for v in videos:
+            if not v.exists():
+                continue
+            dest = done_dir / v.name
+            try:
+                if dest.exists():
+                    dest.unlink()
+                shutil.move(str(v), str(dest))
+                changed.append(dest)
+                log(f"  已移入 done/：{v.name}")
+            except OSError as exc:
+                log(f"  [警告] 移动失败（{v.name}）：{exc}")
+    elif mode == "delete":
+        for v in videos:
+            try:
+                if v.exists():
+                    v.unlink()
+                    changed.append(v)
+                    log(f"  已删除已投稿视频：{v.name}")
+            except OSError as exc:
+                log(f"  [警告] 删除失败（{v.name}）：{exc}")
+    return changed
 
 
 # --------------------------------------------------------------------------
@@ -770,12 +864,14 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
     # 定时发布：录制日期 + N 天的指定钟点
     dtime = None
     if opts.schedule_hour is not None:
-        dtime = schedule_timestamp(info, opts.schedule_hour, opts.schedule_days)
-        if dtime:
-            when = datetime.datetime.fromtimestamp(dtime)
-            log(f"  定时发布：{when:%Y-%m-%d %H:%M}（录制日 +{opts.schedule_days} 天）")
-        else:
+        raw_dtime = schedule_timestamp(info, opts.schedule_hour, opts.schedule_days)
+        if raw_dtime is None:
             log("  定时发布：文件名里没解析出日期，改为立即发布")
+        else:
+            dtime = validate_dtime(raw_dtime, log=log)
+            if dtime is not None:
+                when = datetime.datetime.fromtimestamp(dtime)
+                log(f"  定时发布：{when:%Y-%m-%d %H:%M}（录制日 +{opts.schedule_days} 天）")
     if cover:
         log(f"  封面：{cover.name}")
     else:
@@ -801,12 +897,15 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
         log("    " + " ".join(f'"{c}"' if " " in str(c) else str(c) for c in cmd))
         return {"status": "dry_run", "method": "biliup",
                 "command": [str(c) for c in cmd],
-                "videos": [str(v) for v in videos]}
+                "videos": [str(v) for v in videos],
+                "dtime": dtime}
 
     # 优先用浏览器 Cookie 直投（不需要 access_token）
     if use_cookie:
-        return upload_by_cookie(folder, cfg, videos, opts, title, cover,
+        info = upload_by_cookie(folder, cfg, videos, opts, title, cover,
                                 dtime, log=log)
+        finalize_uploaded_videos(folder, videos, opts, log=log)
+        return info
 
     global _LAST_LINE_NAME
     _LAST_LINE_NAME = ""
@@ -902,6 +1001,7 @@ def upload(folder: Path, cfg: dict, *, dry_run: bool = False,
     }
     write_marker(folder, info)
     log(f"  投稿完成{'，BV ' + info['bvid'] if info['bvid'] else ''}")
+    finalize_uploaded_videos(folder, videos, opts, log=log)
     return info
 
 

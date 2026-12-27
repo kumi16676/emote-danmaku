@@ -157,17 +157,99 @@ def harvest_emotes(path: str | Path) -> HarvestResult:
     return HarvestResult(emotes, raw_comments, total, tokens)
 
 
+def _bracket_code(text: str) -> str:
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    if text.startswith("[") and text.endswith("]"):
+        return text
+    return f"[{text}]"
+
+
+def _slot_emote_code(item: dict, message_text: str) -> str:
+    """Pick a ``[token]`` key for an ``info[0][13]`` big/single emote."""
+    for key in ("text", "emoji"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            return _bracket_code(val)
+    msg = str(message_text or "").strip()
+    if msg.startswith("[") and msg.endswith("]"):
+        return msg
+    unique = item.get("emoticon_unique") or item.get("unique")
+    if isinstance(unique, str) and unique.strip():
+        return _bracket_code(unique)
+    return "[emote]"
+
+
+def _iter_slot13(slot, message_text: str) -> list[tuple[str, EmoteInfo]]:
+    """Parse ``info[0][13]`` big / single-image emote metadata."""
+    if isinstance(slot, str):
+        raw = slot.strip()
+        if not raw or raw in ("{}", "null", "None"):
+            return []
+        if raw.startswith("http://") or raw.startswith("https://") \
+                or raw.startswith("//"):
+            return [(_slot_emote_code({}, message_text),
+                     EmoteInfo(code=_slot_emote_code({}, message_text),
+                               unique="", url=_normalize_emote_url(raw)))]
+        try:
+            slot = json.loads(raw)
+        except Exception:
+            return []
+    items = slot if isinstance(slot, list) else [slot]
+    out: list[tuple[str, EmoteInfo]] = []
+    for item in items:
+        if isinstance(item, str):
+            item = {"url": item}
+        if not isinstance(item, dict):
+            continue
+        url = _normalize_emote_url(item.get("url") or "")
+        if not url:
+            continue
+        code = _slot_emote_code(item, message_text)
+        try:
+            width = int(item.get("width") or 0)
+        except (TypeError, ValueError):
+            width = 0
+        try:
+            height = int(item.get("height") or 0)
+        except (TypeError, ValueError):
+            height = 0
+        out.append((code, EmoteInfo(
+            code=code,
+            unique=str(item.get("emoticon_unique")
+                       or item.get("unique") or ""),
+            url=url,
+            width=width,
+            height=height,
+        )))
+    return out
+
+
+def _normalize_emote_url(url: str) -> str:
+    url = str(url or "").strip()
+    if url.startswith("//"):
+        return "https:" + url
+    if url.startswith("http://") and ".hdslb.com" in url:
+        return "https://" + url[len("http://"):]
+    return url
+
+
 def _iter_emots(payload) -> dict[str, EmoteInfo]:
     """Yield ``[code] -> EmoteInfo`` from one DANMU_MSG raw payload.
 
-    录播姬 writes the ``p``-tag source as ``info[0][15]`` (see its
-    BasicDanmakuWriter), so the emote table arrives as a *string* inside
-    ``extra``; handle both the string and the object form.
+    Handles both emote tables:
+
+    * ``info[0][15].extra.emots`` (string or object form);
+    * ``info[0][13]`` big / single-image emote metadata (dict, list or JSON
+      string).
     """
     found: dict[str, EmoteInfo] = {}
     info = payload.get("info") if isinstance(payload, dict) else None
     if not isinstance(info, list) or not info or not isinstance(info[0], list):
         return found
+    message_text = str(info[1]) if len(info) > 1 and isinstance(info[1], str) else ""
+
     slot = info[0][15] if len(info[0]) > 15 else None
     extra = None
     if isinstance(slot, dict):
@@ -178,23 +260,24 @@ def _iter_emots(payload) -> dict[str, EmoteInfo]:
         except Exception:
             extra = None
     emots = extra.get("emots") if isinstance(extra, dict) else None
-    if not isinstance(emots, dict):
-        return found
-    for code, item in emots.items():
-        if not isinstance(item, dict):
-            continue
-        url = item.get("url") or ""
-        if not url:
-            continue
-        if url.startswith("//"):
-            url = "https:" + url
-        found[code] = EmoteInfo(
-            code=code,
-            unique=item.get("emoticon_unique") or "",
-            url=url,
-            width=int(item.get("width") or 0),
-            height=int(item.get("height") or 0),
-        )
+    if isinstance(emots, dict):
+        for code, item in emots.items():
+            if not isinstance(item, dict):
+                continue
+            url = _normalize_emote_url(item.get("url") or "")
+            if not url:
+                continue
+            found.setdefault(code, EmoteInfo(
+                code=code,
+                unique=item.get("emoticon_unique") or "",
+                url=url,
+                width=int(item.get("width") or 0),
+                height=int(item.get("height") or 0),
+            ))
+
+    slot13 = info[0][13] if len(info[0]) > 13 else None
+    for code, emote in _iter_slot13(slot13, message_text):
+        found.setdefault(code, emote)
     return found
 
 

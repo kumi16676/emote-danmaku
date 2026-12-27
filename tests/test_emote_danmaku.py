@@ -461,9 +461,11 @@ class TestBemBridge(TempDirTest):
         self.assertEqual(len(v), len(set(v)), "variants must be de-duplicated")
         self.assertIn("未定事件簿", v)
 
-    def test_prefix_variants_ignore_tokens_without_underscore(self):
+    def test_prefix_variants_include_generic_tokens(self):
+        """不含下划线的通用表情（[doge]/[妙啊]）也必须能触发查询。"""
         bem = self._module()
-        self.assertEqual(bem._prefix_variants(["[妙啊]", "[doge]"]), [])
+        self.assertEqual(bem._prefix_variants(["[妙啊]", "[doge]"]),
+                         ["妙啊", "doge"])
 
     def test_prefix_variants_ignore_short_prefix(self):
         """A one-character prefix is too generic to search by."""
@@ -538,6 +540,293 @@ class TestDfArgs(unittest.TestCase):
         a = self._args(msgboxSize=[400, 800], msgboxPos="10x20")
         self.assertEqual(a[a.index("--msgboxsize") + 1], "400x800")
         self.assertEqual(a[a.index("--msgboxpos") + 1], "10x20")
+
+
+# --------------------------------------------------------------------------
+# FIX-04: raw info[0][13], bem error propagation, standard-XML resolver
+# --------------------------------------------------------------------------
+
+RAW_BOTH = json.dumps({
+    "cmd": "DANMU_MSG",
+    "info": [
+        [0, 1, 25, 16777215, 1690000000000, 0, 0, "0", 0, 0, 0, "", 0,
+         {"url": "http://i0.hdslb.com/bfs/live/big.png", "width": 120,
+          "height": 120, "emoticon_unique": "official_big",
+          "text": "[大表情]"},
+         "{}",
+         {"extra": json.dumps({
+             "content": "x[妙啊]",
+             "emots": {"[妙啊]": {
+                 "emoji": "[妙啊]", "emoticon_unique": "official_109",
+                 "url": "http://i0.hdslb.com/bfs/live/abc.png",
+                 "width": 138, "height": 60}},
+         })},
+         0],
+        "x[大表情][妙啊]",
+        [10001, "观众", 0, 0, 0, 10000, 1, ""],
+    ],
+})
+
+
+def write_raw_both_xml(path: Path) -> Path:
+    attr = f' raw="{RAW_BOTH.replace(chr(34), "&quot;")}"'
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<i>\n'
+        f'  <d p="1.500,1,25,16777215,1690000000000,0,10001,0" user="观众"{attr}>'
+        'x[大表情][妙啊]</d>\n'
+        '</i>\n', "utf-8")
+    return path
+
+
+class TestRawSlot13(TempDirTest):
+    def test_harvest_parses_slot13_and_extra_emots(self):
+        res = harvest_emotes(write_raw_both_xml(self.tmp / "raw.xml"))
+        self.assertIn("[大表情]", res.emotes)
+        self.assertIn("[妙啊]", res.emotes)
+        big = res.emotes["[大表情]"]
+        self.assertEqual(big.unique, "official_big")
+        self.assertTrue(big.url.startswith("https://"))
+        self.assertTrue(big.url.endswith("/big.png"))
+        self.assertEqual((big.width, big.height), (120, 120))
+
+    def test_slot13_json_string_form(self):
+        from emote_danmaku.xmlfile import _iter_emots
+        payload = {
+            "info": [
+                [0, 1, 25, 16777215, 0, 0, 0, "0", 0, 0, 0, "", 0,
+                 json.dumps({"url": "//i0.hdslb.com/big2.png",
+                             "text": "[大表情2]", "width": 30, "height": 40}),
+                 "{}", "{}", None, 0],
+                "[大表情2]",
+            ]
+        }
+        got = _iter_emots(payload)
+        self.assertIn("[大表情2]", got)
+        self.assertTrue(got["[大表情2]"].url.startswith("https://"))
+
+
+class TestBemErrorsAndDownloadPreference(TempDirTest):
+    def test_run_dependency_missing(self):
+        from emote_danmaku import bem
+        fake = unittest.mock.Mock(returncode=4, stdout=b"", stderr=b"")
+        with unittest.mock.patch.object(bem.subprocess, "run", return_value=fake):
+            with self.assertRaises(bem.BemError) as ctx:
+                bem._run(self.tmp / "bem.py", ["list"])
+        self.assertIn("EXIT_DEP", str(ctx.exception))
+        self.assertEqual(ctx.exception.kind, "dependency_missing")
+
+    def test_run_auth_required_from_json_error(self):
+        from emote_danmaku import bem
+        body = json.dumps({"ok": False, "error": {
+            "code": "auth_required", "message": "需要登录"}}).encode()
+        fake = unittest.mock.Mock(returncode=2, stdout=body, stderr=b"")
+        with unittest.mock.patch.object(bem.subprocess, "run", return_value=fake):
+            with self.assertRaises(bem.BemError) as ctx:
+                bem._run(self.tmp / "bem.py", ["list"])
+        self.assertIn("auth_required", str(ctx.exception))
+
+    def test_run_ssl_error_kept_in_message(self):
+        from emote_danmaku import bem
+        fake = unittest.mock.Mock(returncode=1, stdout=b"", stderr=(
+            b"SSLError: CERTIFICATE_VERIFY_FAILED"))
+        with unittest.mock.patch.object(bem.subprocess, "run", return_value=fake):
+            with self.assertRaises(bem.BemError) as ctx:
+                bem._run(self.tmp / "bem.py", ["list"])
+        self.assertIn("CERTIFICATE_VERIFY_FAILED", str(ctx.exception))
+
+    def test_run_timeout_is_classified(self):
+        import subprocess
+        from emote_danmaku import bem
+        with unittest.mock.patch.object(
+                bem.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired("bem", 1)):
+            with self.assertRaises(bem.BemError) as ctx:
+                bem._run(self.tmp / "bem.py", ["list"], timeout=1)
+        self.assertIn("timeout", str(ctx.exception))
+
+    def test_fetch_missing_does_not_swallow_bem_error(self):
+        from emote_danmaku import bem
+        lib = make_library(self.tmp)
+        fake_bem = self.tmp / "bem.py"
+        fake_bem.write_text("# stub", encoding="utf-8")
+        with unittest.mock.patch.object(bem, "find_bem",
+                                        return_value=fake_bem):
+            with unittest.mock.patch.object(
+                    bem, "build_catalog",
+                    side_effect=bem.BemError("auth_required")):
+                with self.assertRaises(bem.BemError):
+                    bem.fetch_missing(["[新表情]"], lib, bem=fake_bem)
+
+    def test_download_prefers_static_url_then_gif(self):
+        from emote_danmaku import bem
+
+        class FakeLib:
+            root = self.tmp
+            def __init__(self, fail_static=False):
+                self.calls = []
+                self.fail_static = fail_static
+            def find(self, token):
+                return None
+            def add_remote(self, url, name, **kw):
+                self.calls.append(url)
+                if self.fail_static and url == "https://static.png":
+                    raise RuntimeError("static failed")
+                return {}, "added"
+
+        catalog = {"[doge]": bem.BemEmote(
+            "[doge]", "https://static.png", "https://anim.gif", "小黄脸", 1)}
+        fake_bem = self.tmp / "bem.py"
+        fake_bem.write_text("# stub", encoding="utf-8")
+        with unittest.mock.patch.object(bem, "find_bem",
+                                        return_value=fake_bem):
+            with unittest.mock.patch.object(bem, "build_catalog",
+                                            return_value=catalog):
+                lib1 = FakeLib()
+                res = bem.fetch_missing(["[doge]"], lib1, bem=fake_bem)
+                self.assertEqual(res.added, ["[doge]"])
+                self.assertEqual(lib1.calls, ["https://static.png"])
+
+                lib2 = FakeLib(fail_static=True)
+                res2 = bem.fetch_missing(["[doge]"], lib2, bem=fake_bem)
+                self.assertEqual(res2.added, ["[doge]"])
+                self.assertEqual(lib2.calls,
+                                 ["https://static.png", "https://anim.gif"])
+
+
+class TestEmoteResolver(TempDirTest):
+    def _panel_payload(self):
+        return {
+            "code": 0,
+            "data": {"packages": [{
+                "id": 1, "text": "小黄脸",
+                "emote": [
+                    {"text": "[doge]", "emoticon_unique": "official_1",
+                     "url": "https://i0.hdslb.com/bfs/emote/doge.png"},
+                    {"text": "[妙啊]", "emoticon_unique": "official_2",
+                     "url": "https://i0.hdslb.com/bfs/emote/miao.png"},
+                ],
+            }]},
+        }
+
+    def _standard_xml(self):
+        p = self.tmp / "standard.xml"
+        p.write_text(
+            '<?xml version="1.0" encoding="utf-8"?>\n<i>\n'
+            '  <d p="1.5,1,25,16777215,1690000000000,0,1,0" user="观众">'
+            '好[doge]啊[妙啊]</d>\n</i>\n', "utf-8")
+        return p
+
+    def test_standard_xml_hits_panel_api(self):
+        from emote_danmaku import http
+        from emote_danmaku.emote_resolver import resolve_xml
+
+        lib = EmoteLibrary(self.tmp / "emotes")
+        xml = self._standard_xml()
+        urls = []
+
+        def fake_json(url, **kw):
+            urls.append(url)
+            if "user/panel/web" in url:
+                return self._panel_payload()
+            return {"code": 0, "data": {}}
+
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+        with unittest.mock.patch.object(http, "request_json",
+                                        side_effect=fake_json):
+            with unittest.mock.patch.object(http, "request_bytes",
+                                            return_value=png):
+                report = resolve_xml(xml, lib)
+        self.assertEqual(set(report.added), {"[doge]", "[妙啊]"})
+        self.assertEqual(report.missing, [])
+        self.assertIsNotNone(lib.find("[doge]"))
+        self.assertIsNotNone(lib.find("[妙啊]"))
+        self.assertTrue(any("user/panel/web" in u and "business=reply" in u
+                            for u in urls))
+
+    def test_package_api_used_when_panel_only_has_metadata(self):
+        from emote_danmaku import http
+        from emote_danmaku.emote_resolver import resolve_emotes
+
+        lib = EmoteLibrary(self.tmp / "emotes")
+        urls = []
+
+        def fake_json(url, **kw):
+            urls.append(url)
+            if "user/panel/web" in url:
+                return {"code": 0, "data": {"packages": [
+                    {"id": 42, "text": "某包"}]}}
+            if "x/emote/package" in url:
+                return {"code": 0, "data": {"packages": [{
+                    "id": 42, "text": "某包",
+                    "emote": [{"text": "[doge]", "emoticon_unique": "o1",
+                               "url": "https://i0.hdslb.com/doge.png"}]}]}}
+            return {"code": 0, "data": {}}
+
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+        with unittest.mock.patch.object(http, "request_json",
+                                        side_effect=fake_json):
+            with unittest.mock.patch.object(http, "request_bytes",
+                                            return_value=png):
+                report = resolve_emotes(["[doge]"], lib)
+        self.assertEqual(report.added, ["[doge]"])
+        self.assertTrue(any("ids=42" in u for u in urls))
+
+    def test_bem_errors_are_recorded_in_report(self):
+        from emote_danmaku import bem as bem_mod
+        from emote_danmaku import http
+        from emote_danmaku.emote_resolver import EmoteResolver
+
+        cases = [
+            (bem_mod.BemError("auth_required: 需要登录",
+                              kind="auth_required"), "auth_required"),
+            (bem_mod.BemError("EXIT_DEP: 缺少依赖",
+                              kind="dependency_missing"), "EXIT_DEP"),
+            (bem_mod.BemError("CERTIFICATE_VERIFY_FAILED",
+                              kind="ssl_error"), "CERTIFICATE_VERIFY_FAILED"),
+        ]
+        for exc, needle in cases:
+            with self.subTest(needle=needle):
+                lib = EmoteLibrary(self.tmp / f"emotes_{needle}")
+                with unittest.mock.patch.object(
+                        http, "request_json",
+                        return_value={"code": -101, "message": "未登录"}):
+                    with unittest.mock.patch.object(
+                            bem_mod, "fetch_missing", side_effect=exc):
+                        report = EmoteResolver(lib).resolve(["[doge]"])
+                self.assertIn("bem", report.errors_by_source)
+                self.assertIn(needle, report.errors_by_source["bem"])
+                self.assertEqual(report.missing, ["[doge]"])
+
+    def test_raw_harvest_only_when_enabled(self):
+        from emote_danmaku import bem as bem_mod
+        from emote_danmaku import http
+        from emote_danmaku.emote_resolver import EmoteResolver
+
+        xml = write_raw_both_xml(self.tmp / "raw.xml")
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 16
+        lib = EmoteLibrary(self.tmp / "emotes")
+
+        def run(enabled):
+            with unittest.mock.patch.object(
+                    http, "request_json",
+                    return_value={"code": 0, "data": {}}):
+                with unittest.mock.patch.object(
+                        bem_mod, "fetch_missing",
+                        side_effect=bem_mod.BemError("bem unavailable")):
+                    with unittest.mock.patch.object(
+                            http, "request_bytes", return_value=png):
+                        return EmoteResolver(
+                            lib, enable_raw_harvest=enabled
+                        ).resolve(["[大表情]", "[妙啊]"], xml_path=xml)
+
+        off = run(False)
+        self.assertEqual(off.added, [])
+        self.assertEqual(set(off.missing), {"[大表情]", "[妙啊]"})
+
+        on = run(True)
+        self.assertEqual(set(on.added), {"[大表情]", "[妙啊]"})
+        self.assertIsNotNone(lib.find("[大表情]"))
+        self.assertIsNotNone(lib.find("[妙啊]"))
 
 
 if __name__ == "__main__":

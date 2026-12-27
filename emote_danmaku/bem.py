@@ -25,6 +25,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import http
+
 #: bem 的退出码含义（与其 docstring 一致）
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -35,6 +37,12 @@ EXIT_DEP = 4
 
 class BemError(RuntimeError):
     """bem 不可用或调用失败。"""
+
+    def __init__(self, message: str, *, kind: str = "",
+                 exit_code: int | None = None):
+        super().__init__(message)
+        self.kind = kind
+        self.exit_code = exit_code
 
 
 @dataclass
@@ -98,30 +106,58 @@ def _run(bem: Path, args: list[str], *, cookie: str = "", timeout: float = 60.0,
         cmd += ["--proxy", proxy]
     cmd += args
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    # Make tools/bem.py (requests) trust the same certifi bundle instead of
+    # failing with CERTIFICATE_VERIFY_FAILED on Windows.
+    try:
+        import certifi  # type: ignore
+        bundle = certifi.where()
+        if bundle:
+            env.setdefault("REQUESTS_CA_BUNDLE", bundle)
+            env.setdefault("CURL_CA_BUNDLE", bundle)
+    except Exception:  # noqa: BLE001
+        pass
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=timeout, env=env)
     except subprocess.TimeoutExpired as exc:
-        raise BemError(f"bem 超时（{timeout}s）") from exc
+        raise BemError(f"bem 超时（timeout，{timeout}s）",
+                       kind="timeout") from exc
 
     out = proc.stdout.decode("utf-8", errors="replace").strip()
     err = proc.stderr.decode("utf-8", errors="replace").strip()
 
     if proc.returncode == EXIT_DEP:
-        raise BemError("bem 缺少依赖，请先执行：pip install biliemoji==2.0.0")
+        raise BemError(
+            "EXIT_DEP: bem 缺少依赖，请先执行：pip install biliemoji==2.0.0",
+            kind="dependency_missing", exit_code=proc.returncode)
 
     # 部分失败(3) 仍会输出 JSON，可以继续用
     if not out:
-        raise BemError(f"bem 没有输出（退出码 {proc.returncode}）：{err[:300]}")
+        kind = http.classify_code(None, err) if err else "unknown"
+        raise BemError(
+            f"bem 没有输出（退出码 {proc.returncode}）：{err[:300]}",
+            kind=kind, exit_code=proc.returncode)
     try:
         payload = json.loads(out)
     except json.JSONDecodeError as exc:
-        raise BemError(f"bem 输出不是 JSON：{out[:200]}") from exc
+        raise BemError(f"invalid_output: bem 输出不是 JSON：{out[:200]}",
+                       kind="invalid_output",
+                       exit_code=proc.returncode) from exc
 
     if not payload.get("ok") and proc.returncode in (EXIT_ERROR, EXIT_NOT_FOUND):
         err_obj = payload.get("error") or {}
-        msg = err_obj.get("message") or err
+        msg = str(err_obj.get("message") or err or "bem 调用失败")
         hint = err_obj.get("hint")
-        raise BemError(f"{msg}" + (f"\n提示：{hint}" if hint else ""))
+        err_code = str(err_obj.get("code") or "").strip()
+        classified = http.classify_code(None, msg)
+        if classified not in ("unknown", "network_error", "api_error"):
+            kind = classified
+        else:
+            kind = err_code or classified
+        if kind and kind not in msg.lower():
+            msg = f"{kind}: {msg}"
+        if hint:
+            msg += f"\n提示：{hint}"
+        raise BemError(msg, kind=kind, exit_code=proc.returncode)
     return payload
 
 
@@ -148,10 +184,11 @@ def package_emotes(bem: Path, package_id: int, *, cookie: str = "",
     for e in payload.get("emotes") or []:
         text = str(e.get("text") or "").strip()
         url = str(e.get("url") or "").strip()
-        if not text or not url:
+        gif_url = str(e.get("gif_url") or "").strip() or None
+        if not text or not (url or gif_url):
             continue
         out.append(BemEmote(text=text, url=url,
-                            gif_url=(e.get("gif_url") or None),
+                            gif_url=gif_url,
                             package=name, package_id=int(package_id)))
     return out
 
@@ -273,11 +310,15 @@ def _prefix_variants(tokens) -> list[str]:
     raw: list[str] = []
     for tok in tokens:
         body = tok.strip().strip("[]")
-        if "_" not in body:
+        if not body:
             continue
-        head = body.split("_", 1)[0].strip()
-        if len(head) >= 2:
-            raw.append(head)
+        if "_" in body:
+            head = body.split("_", 1)[0].strip()
+            if len(head) >= 2:
+                raw.append(head)
+        elif len(body) >= 2:
+            # generic emotes like [doge] / [妙啊] have no package prefix
+            raw.append(body)
 
     # exact prefix first
     for head in raw:
@@ -289,79 +330,36 @@ def _prefix_variants(tokens) -> list[str]:
 
 
 def cookie_from_biliup(path: Path | None = None) -> str:
-    """从 biliup 的 ``cookies.json`` 拼出 bem 需要的 Cookie 字符串。
-
-    biliup 的结构是::
-
-        {"cookie_info": {"cookies": [{"name": "SESSDATA", "value": "..."}, ...]},
-         "token_info": {...}, "sso": [...], "platform": "BiliTV"}
-
-    bem 要的是 ``SESSDATA=xxx; bili_jct=yyy; DedeUserID=zzz`` 这种串。
-    读不到就返回空串，由调用方决定是否报错。
-    """
-    import json
-
-    cands: list[Path] = []
-    if path:
-        cands.append(Path(path).expanduser())
-    env = os.environ.get("BILIUP_COOKIE", "").strip()
-    if env:
-        cands.append(Path(env).expanduser())
+    """从 biliup 的 ``cookies.json`` 拼出 bem 需要的 Cookie 字符串。"""
     here = Path(__file__).resolve().parent.parent
-    cands += [here / "cookies.json", Path.home() / "cookies.json"]
-
-    for p in cands:
-        if not p.is_file():
-            continue
-        try:
-            data = json.loads(p.read_text(encoding="utf-8-sig", errors="replace"))
-        except (json.JSONDecodeError, OSError):
-            continue
-        info = data.get("cookie_info") or {}
-        cks = info.get("cookies") or []
-        pairs = [f"{c.get('name')}={c.get('value')}" for c in cks
-                 if c.get("name") and c.get("value") is not None]
-        if pairs:
-            return "; ".join(pairs)
-    return ""
+    return http.cookie_from_biliup(path, project_root=here)
 
 
 def resolve_cookie(cfg: dict | None = None, *, explicit: str = "",
                    biliup_path: Path | None = None) -> tuple[str, str]:
     """决定用哪个 cookie，返回 ``(cookie 字符串, 来源说明)``。
 
-    优先级：
-
-    1. 显式传入（命令行 ``--cookie``）
-    2. config 里的 ``cookie`` 字段（旧方式，浏览器导出的串）
-    3. **biliup 的 cookies.json**（推荐，扫码登录得到的，最稳）
-
-    这样用户只要跑过一次 ``登录.bat``，bem 就自动可用。
+    优先级：显式参数 > config.cookie（由 load_config 合并
+    config.local.json）> biliup cookies.json。
     """
-    if explicit.strip():
-        return explicit.strip(), "命令行"
-
-    cfg = cfg or {}
-    legacy = str(cfg.get("cookie") or "").strip()
-    if legacy:
-        return legacy, "config.cookie"
-
-    got = cookie_from_biliup(biliup_path)
-    if got:
-        return got, "biliup cookies.json"
-    return "", ""
+    here = Path(__file__).resolve().parent.parent
+    return http.resolve_cookie(
+        cfg, explicit=explicit, biliup_path=biliup_path,
+        env_var="", project_root=here)
 
 
 def fetch_missing(tokens, library, *, bem: Path | None = None, cookie: str = "",
                   proxy: str = "", query: str = "", limit: int = 0,
                   log=None, timeout: float = 120.0,
                   max_age: float = 7 * 86400,
-                  full_scan: bool = False) -> FetchResult:
+                  full_scan: bool = False,
+                  insecure_tls: bool = False) -> FetchResult:
     """把 ``tokens`` 里本地缺失的表情从 B 站下载进表情库。
 
     ``tokens`` 是弹幕里出现的 ``[表情名]`` 列表。返回的 ``FetchResult``
     分四类：新增、本地已有、bem 里找不到（跳过）、下载失败。
-    无论哪一类都不会抛异常打断压制流程。
+    bem 不可用 / 鉴权失败 / SSL / 超时等致命错误会以 ``BemError`` 抛出，
+    由调用方记录到 ``errors_by_source``，不再静默吞掉。
     """
     result = FetchResult()
     todo: list[str] = []
@@ -398,8 +396,10 @@ def fetch_missing(tokens, library, *, bem: Path | None = None, cookie: str = "",
             found = build_catalog(path, cookie=cookie, proxy=proxy,
                                   query=query_text, limit=limit, log=None,
                                   timeout=timeout, max_age=max_age)
-        except BemError:
-            return 0
+        except BemError as exc:
+            if log:
+                log(f"      查询「{query_text}」失败：{exc}")
+            raise
         for k, v in found.items():
             catalog.setdefault(k, v)
         return len(catalog) - before
@@ -436,14 +436,26 @@ def fetch_missing(tokens, library, *, bem: Path | None = None, cookie: str = "",
         if emote is None:
             result.missing.append(tok)
             continue
-        url = emote.gif_url or emote.url
-        try:
-            library.add_remote(url, emote.text,
-                               unique=f"bem_{emote.package_id}_{emote.text}",
-                               cookie=cookie, timeout=timeout)
-            result.added.append(tok)
-        except Exception as exc:  # noqa: BLE001 单个失败不该中断整批
+        # Prefer the static PNG (vectorize only uses the first frame, so a
+        # GIF is larger and slower with no visual benefit); fall back to GIF.
+        urls = [u for u in (emote.url, emote.gif_url) if u]
+        if not urls:
+            result.failed.append(tok)
+            continue
+        last_exc: Exception | None = None
+        for url in urls:
+            try:
+                library.add_remote(
+                    url, emote.text,
+                    unique=f"bem_{emote.package_id}_{emote.text}",
+                    cookie=cookie, timeout=timeout, proxy=proxy,
+                    insecure_tls=insecure_tls)
+                result.added.append(tok)
+                break
+            except Exception as exc:  # noqa: BLE001
+                last_exc = exc
+        else:
             result.failed.append(tok)
             if log:
-                log(f"      下载失败 {tok}：{exc}")
+                log(f"      下载失败 {tok}：{last_exc}")
     return result

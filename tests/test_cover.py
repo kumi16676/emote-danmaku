@@ -48,6 +48,29 @@ class TestEarliestVideo(unittest.TestCase):
         vs = [Path("bbb.flv"), Path("aaa.flv")]
         self.assertEqual(U.earliest_video(vs).name, "aaa.flv")
 
+    def test_matched_recording_sorts_before_unmatched(self):
+        vs = [Path("aaa.flv"),
+              Path("录制-1-20261211-090000-1-a.flv")]
+        self.assertEqual(U.earliest_video(vs).name,
+                         "录制-1-20261211-090000-1-a.flv")
+
+    def test_order_matches_part_index(self):
+        vs = [
+            Path("录制-1-20261212-100000-1-a_带表情_part02.mp4"),
+            Path("录制-1-20261212-100000-1-a_带表情_part01.mp4"),
+            Path("录制-1-20261212-090000-1-b_带表情.mp4"),
+            Path("zzz.mp4"),
+        ]
+        self.assertEqual(U.earliest_video(vs), sorted(vs, key=U._part_index)[0])
+
+    def test_part_index_key_shape(self):
+        matched = Path("录制-1-20261212-200000-1-a_part02.mp4")
+        self.assertEqual(U._part_index(matched),
+                         (0, "20261212200000", 2, matched.name.lower()))
+        unmatched = Path("a_part2.mp4")
+        self.assertEqual(U._part_index(unmatched),
+                         (1, "", 2, unmatched.name.lower()))
+
     def test_empty_raises(self):
         with self.assertRaises(U.UploadError):
             U.earliest_video([])
@@ -119,6 +142,10 @@ class TestCoverOption(unittest.TestCase):
     def test_cover_at_configurable(self):
         o = U.UploadOptions.from_config({"upload": {"coverAt": 5.5}})
         self.assertEqual(o.cover_at, 5.5)
+
+    def test_cover_at_zero_preserved(self):
+        o = U.UploadOptions.from_config({"upload": {"coverAt": 0}})
+        self.assertEqual(o.cover_at, 0.0)
 
 
 if __name__ == "__main__":

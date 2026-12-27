@@ -19,17 +19,24 @@ import argparse
 import json
 import os
 import shutil
-import re
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 from . import __version__
-from .ass import (EMOTE_STYLE, AssDocument, RenderOptions, TextMetrics, read_ass,
-                  transform, write_ass)
+from .ass import (EMOTE_STYLE, TOKEN_RE, AssDocument, RenderOptions, TextMetrics,
+                  read_ass, transform, write_ass)
+from .http import load_config, resolve_cookie
 from .library import EmoteLibrary, LibraryError
 from .vectorize import TraceError, trace_image
+
+CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
+
+
+def _config_path() -> Path:
+    env = os.environ.get("EMOTE_CONFIG", "").strip()
+    return Path(env) if env else CONFIG_PATH
 
 
 def _default_library() -> Path:
@@ -79,12 +86,24 @@ def cmd_library_add(args) -> int:
     return 0
 
 
+def _load_cli_config() -> dict:
+    try:
+        return load_config(_config_path()) or {}
+    except Exception:  # noqa: BLE001 读不到配置就按空配置继续
+        return {}
+
+
+def _cli_cookie(args) -> str:
+    """Resolve cookie via explicit > env > config.local > config > cookies.json."""
+    cfg = _load_cli_config()
+    cookie, _source = resolve_cookie(
+        cfg, explicit=getattr(args, "cookie", "") or "")
+    return cookie
+
+
 def cmd_library_fetch(args) -> int:
     lib = _library(args)
-    cookie = args.cookie or os.environ.get("BILIBILI_COOKIE", "")
-    if not cookie:
-        # 批处理菜单调用时不带 --cookie，回退到项目 config.json
-        cookie = _cookie_from_config()
+    cookie = _cli_cookie(args)
     if not cookie:
         print("提示：未提供 --cookie / BILIBILI_COOKIE，B 站可能只返回通用表情。",
               file=sys.stderr)
@@ -128,7 +147,7 @@ def cmd_library_harvest(args) -> int:
         print(f"没有找到表情弹幕（共 {result.total_comments} 条弹幕，"
               f"raw 数据 {result.raw_comments} 条，表情表 {len(result.emotes)} 个）。")
         return 0
-    cookie = args.cookie or os.environ.get("BILIBILI_COOKIE", "")
+    cookie = _cli_cookie(args)
     added = updated = failed = 0
     for i, (code, info) in enumerate(sorted(wanted.items()), 1):
         name = code.strip("[]")
@@ -151,15 +170,10 @@ def cmd_library_harvest(args) -> int:
 
 
 def _cookie_from_config() -> str:
-    """读项目 config.json 里的 cookie，供批处理菜单这类无参数调用使用。"""
-    try:
-        cfg_path = Path(__file__).resolve().parent.parent / "config.json"
-        if not cfg_path.is_file():
-            return ""
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        return str(data.get("cookie") or "").strip()
-    except Exception:  # noqa: BLE001 读不到就当没有
-        return ""
+    """读合并后的 config.json + config.local.json，解析出可用 Cookie。"""
+    cfg = _load_cli_config()
+    cookie, _source = resolve_cookie(cfg)
+    return cookie
 
 
 def cmd_library_bem(args) -> int:
@@ -171,7 +185,7 @@ def cmd_library_bem(args) -> int:
         return 2
 
     lib = _library(args)
-    cookie = args.cookie or os.environ.get("BILIBILI_COOKIE", "")
+    cookie = _cli_cookie(args)
 
     # source 既可以是 XML，也可以直接是表情名
     tokens: list[str] = []
@@ -182,7 +196,7 @@ def cmd_library_bem(args) -> int:
 
             found = set()
             for d in parse_xml(p):
-                for m in re.finditer(r"\[[^\[\]\s]{1,40}\]", d.text or ""):
+                for m in TOKEN_RE.finditer(d.text or ""):
                     found.add(m.group(0))
             tokens.extend(sorted(found))
             print(f"{p.name}: 提取到 {len(found)} 种表情")

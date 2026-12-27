@@ -882,7 +882,7 @@ def build_ass(cfg: dict, xml: Path, video: Path | None) -> tuple[Path, Path]:
         # 正好覆盖房间接口拿不到的（别家粉丝牌、活动表情等）。
         if cfg_get(cfg, "bem_auto_fetch", True):
             missing_tokens = [t for t, _ in ranked]
-            fetched = _try_bem_fetch(cfg, lib, missing_tokens)
+            fetched = _try_bem_fetch(cfg, lib, missing_tokens, xml_path=xml)
             if fetched and fetched.added:
                 log(f"  已自动补下载 {len(fetched.added)} 个，正在重新生成 ASS…")
                 # 表情库变了，需要重跑一遍注入
@@ -927,24 +927,29 @@ def _render_options(cfg: dict):
     )
 
 
-def _try_bem_fetch(cfg: dict, lib, tokens):
-    """用 bem 补下载缺失表情；不可用时返回 None 并给出提示。"""
+def _try_bem_fetch(cfg: dict, lib, tokens, xml_path: Path | None = None):
+    """用 EmoteResolver 自动补齐缺失表情；不可用时返回 None 并给出提示。"""
     try:
-        from emote_danmaku.bem import BemError, fetch_missing
+        from emote_danmaku.emote_resolver import EmoteResolver
     except ImportError:
         return None
     try:
         log("  尝试从 B 站表情库自动补下载…")
-        return fetch_missing(
-            tokens, lib,
-            bem=cfg_get(cfg, "bem_path", "") or None,
-            cookie=_resolve_bem_cookie(cfg),
-            proxy=cfg_get(cfg, "bem_proxy", "") or "",
-            query=cfg_get(cfg, "bem_query", "") or "",
-            full_scan=bool(cfg_get(cfg, "bem_full_scan", False)),
-            log=log,
-        )
-    except BemError as exc:
+        resolver = EmoteResolver.from_config(lib, cfg, log=log)
+        report = resolver.resolve(tokens, xml_path=xml_path)
+        for source, err in report.errors_by_source.items():
+            log(f"    [{source}] {err}")
+
+        class _Report:
+            pass
+
+        out = _Report()
+        out.added = list(report.added)
+        out.existed = list(report.existed)
+        out.missing = list(report.missing)
+        out.failed = []
+        return out
+    except Exception as exc:  # noqa: BLE001 自动补表情失败不阻断压制
         log(f"  跳过自动下载：{exc}")
         return None
 

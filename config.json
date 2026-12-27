@@ -94,6 +94,8 @@
   "_bem_query": "只在这些表情包里查找（按包名过滤），留空=全部。例如填 “小黄脸” 会快很多。",
   "bem_proxy": "",
   "_bem_proxy": "访问 B 站用的代理，例如 http://127.0.0.1:7890。留空=直连。",
+  "enable_raw_harvest": false,
+  "_enable_raw_harvest": "true=允许从录播姬 XML 的 raw 原始数据里兜底抓表情（可选高级功能，默认关闭；标准轻量 XML 不需要开启）。",
   "_unknown_emote": "库里没有的表情：text = 保留 [名字] 文字；drop = 直接不显示。",
   "_说明_压制": "=== 压制 ===",
   "encoder": "auto",

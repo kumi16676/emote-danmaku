@@ -96,6 +96,21 @@ class TestCover(TempDir):
         (self.tmp / "my.png").write_bytes(b"x")
         self.assertEqual(U.find_cover(self.tmp, "my.png").name, "my.png")
 
+    def test_emote_video_matches_original_cover(self):
+        """_带表情.mp4 应命中录播姬按原文件名保存的 .cover.jpg。"""
+        cover = self.tmp / "录制-1-20261212-100000-1-x.cover.jpg"
+        cover.write_bytes(b"x")
+        video = self.tmp / "录制-1-20261212-100000-1-x_带表情.mp4"
+        video.write_bytes(b"x")
+        self.assertEqual(U.find_cover(self.tmp, video=video), cover)
+
+    def test_split_emote_video_matches_original_cover(self):
+        cover = self.tmp / "录制-1-20261212-100000-1-x.cover.jpg"
+        cover.write_bytes(b"x")
+        video = self.tmp / "录制-1-20261212-100000-1-x_带表情_part02.mp4"
+        video.write_bytes(b"x")
+        self.assertEqual(U.find_cover(self.tmp, video=video), cover)
+
 
 class TestBuildCommand(TempDir):
     def _opts(self, **kw):
@@ -180,6 +195,56 @@ class TestMarker(TempDir):
         res = U.upload(self.tmp, {"upload": {"enabled": True}},
                        dry_run=True, force=True, log=lambda *_: None)
         self.assertEqual(res["status"], "dry_run")
+
+    def test_write_marker_merges_old_files(self):
+        """投完 Day 2 不能覆盖丢失 Day 1 的已投文件记录。"""
+        U.write_marker(self.tmp, {"bvid": "BV1day1", "files": ["day1.mp4"]})
+        U.write_marker(self.tmp, {"bvid": "BV1day2", "files": ["day2.mp4"]})
+        m = U.read_marker(self.tmp)
+        self.assertEqual(m["files"], ["day1.mp4", "day2.mp4"])
+        self.assertEqual(m["bvid"], "BV1day2")
+
+    def test_write_marker_merges_duplicates(self):
+        U.write_marker(self.tmp, {"files": ["a.mp4", "b.mp4"]})
+        U.write_marker(self.tmp, {"files": ["b.mp4", "c.mp4"]})
+        self.assertEqual(U.read_marker(self.tmp)["files"],
+                         ["a.mp4", "b.mp4", "c.mp4"])
+
+
+class TestKeepVideo(TempDir):
+    def _opts(self, value):
+        return U.UploadOptions.from_config({"upload": {"keepVideo": value}})
+
+    def test_parse_modes(self):
+        self.assertEqual(self._opts("keep").keep_video, "keep")
+        self.assertEqual(self._opts("move_done").keep_video, "move_done")
+        self.assertEqual(self._opts("delete").keep_video, "delete")
+        self.assertEqual(self._opts(True).keep_video, "keep")
+        self.assertEqual(self._opts(False).keep_video, "delete")
+        self.assertEqual(self._opts(None).keep_video, "keep")
+
+    def test_keep_leaves_files(self):
+        video = self.tmp / "a.mp4"
+        video.write_bytes(b"x")
+        U.finalize_uploaded_videos(self.tmp, [video], self._opts("keep"),
+                                   log=lambda *_: None)
+        self.assertTrue(video.is_file())
+
+    def test_move_done_moves_file(self):
+        video = self.tmp / "a.mp4"
+        video.write_bytes(b"x")
+        U.finalize_uploaded_videos(self.tmp, [video],
+                                   self._opts("move_done"),
+                                   log=lambda *_: None)
+        self.assertFalse(video.exists())
+        self.assertTrue((self.tmp / "done" / "a.mp4").is_file())
+
+    def test_delete_removes_file(self):
+        video = self.tmp / "a.mp4"
+        video.write_bytes(b"x")
+        U.finalize_uploaded_videos(self.tmp, [video], self._opts("delete"),
+                                   log=lambda *_: None)
+        self.assertFalse(video.exists())
 
 
 class TestUploadGuards(TempDir):
