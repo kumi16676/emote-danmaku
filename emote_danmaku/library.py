@@ -320,6 +320,32 @@ class EmoteLibrary:
             self._register(entry)
         return "added"
 
+    def remove(self, entry_id: str, *, delete_files: bool = True) -> bool:
+        """Remove one entry from the index (and optionally its image file)."""
+        with self._lock:
+            entry = self._entries.pop(entry_id, None)
+            if entry is None:
+                return False
+            self._by_unique.clear()
+            self._by_name.clear()
+            for item in self._entries.values():
+                for raw in (item.get("name"), item.get("stem")):
+                    if raw:
+                        self._by_name.setdefault(normalize_key(raw), item["id"])
+                for raw in item.get("aliases", []):
+                    if raw:
+                        self._by_name.setdefault(normalize_key(raw), item["id"])
+                if item.get("unique"):
+                    self._by_unique.setdefault(
+                        normalize_key(item["unique"]), item["id"])
+            if delete_files and entry.get("file"):
+                try:
+                    (self.images_dir / entry["file"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.save()
+            return True
+
     def add_remote(self, url: str, name: str, unique: str = "", *,
                    cookie: str = "", timeout: float = 20.0,
                    proxy: str = "",

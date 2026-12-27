@@ -107,6 +107,21 @@ class FFmpegAdapter:
         self.work_dir = Path(work_dir) if work_dir else None
         self._encoder_cache: dict[str, bool] = {}
 
+    def list_encoders(self) -> list[str]:
+        if not self.exe or not self.exe.is_file():
+            return []
+        try:
+            proc = subprocess.run(
+                [str(self.exe), "-hide_banner", "-encoders"],
+                capture_output=True, text=True, errors="replace", timeout=15)
+        except Exception:  # noqa: BLE001
+            return []
+        text = (proc.stdout or "") + (proc.stderr or "")
+        return [enc for enc in ("hevc_nvenc", "hevc_qsv", "hevc_amf",
+                                "libx265", "h264_nvenc", "h264_qsv",
+                                "h264_amf", "libx264")
+                if re.search(rf"\b{re.escape(enc)}\b", text)]
+
     def health(self) -> dict:
         if not self.exe or not self.exe.is_file():
             return {"ok": False, "available": False, "path": "",
@@ -115,13 +130,9 @@ class FFmpegAdapter:
                     "error": {"code": "tool_missing",
                               "message": "找不到 ffmpeg",
                               "retryable": False, "raw": ""}}
-        encoders = []
-        for enc in ("hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265",
-                    "h264_nvenc", "libx264"):
-            if self.encoder_ok(enc):
-                encoders.append(enc)
         return {"ok": True, "available": True, "path": str(self.exe),
-                "ffprobe": str(self.ffprobe or ""), "encoders": encoders}
+                "ffprobe": str(self.ffprobe or ""),
+                "encoders": self.list_encoders()}
 
     def encoder_ok(self, encoder: str) -> bool:
         if encoder in self._encoder_cache:
