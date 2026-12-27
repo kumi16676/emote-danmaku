@@ -1,0 +1,18 @@
+services:
+  emote-danmaku:
+    build: .
+    container_name: emote-danmaku
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      # 服务端模式暴露 0.0.0.0 时必须启用鉴权（见 AGENTS.md / SPEC_ARCH.md）
+      EMOTE_APP_TOKEN: ${EMOTE_APP_TOKEN:?请设置 EMOTE_APP_TOKEN 后再启动}
+      EMOTE_WORKSPACE: /workspace
+    volumes:
+      - ./workspace:/workspace
+      # 可选：挂载外部录播姬目录与工具
+      # - ./recordings:/workspace/recordings
+      # - ./tools:/app/tools:ro
+    command: ["--host", "0.0.0.0", "--port", "8000",
+              "--workspace", "/workspace", "--mode", "server"]

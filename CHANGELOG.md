@@ -5,6 +5,12 @@
 
 ## [Unreleased]
 
+### 新增
+
+- 阶段 C：FastAPI + SQLite(WAL) 后端（工作目录、任务引擎、外部工具适配器、
+  REST/WebSocket API）、Vue 3 + TypeScript + Naive UI 控制台、Tauri v2
+  桌面壳（Python Sidecar 生命周期 + 托盘驻留）与 Docker 服务端镜像。
+
 ### 修复
 
 - `biliup` 投稿：注入可写 `TMP`/`TEMP`/`TMPDIR` 与 `cwd`、原始日志落盘、
