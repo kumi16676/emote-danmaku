@@ -1,0 +1,59 @@
+:root {
+  color-scheme: dark;
+  font-family: "Microsoft YaHei", "Segoe UI", system-ui, sans-serif;
+}
+html, body, #app {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: #101014;
+  color: #e6e8ee;
+}
+.page {
+  padding: 20px 24px;
+  max-width: 1400px;
+}
+.page h2 {
+  margin: 0 0 16px;
+  font-weight: 600;
+}
+.toolbar {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 14px;
+}
+.emote-card {
+  background: #1b1d25;
+  border-radius: 10px;
+  padding: 10px;
+  text-align: center;
+}
+.emote-card img {
+  width: 100%;
+  height: 96px;
+  object-fit: contain;
+  background: #262936;
+  border-radius: 6px;
+}
+.emote-name {
+  margin: 8px 0 4px;
+  font-size: 13px;
+  word-break: break-all;
+}
+.muted {
+  color: #8b93a7;
+  font-size: 12px;
+}
+.mono {
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+}

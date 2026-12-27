@@ -43,6 +43,9 @@ venv/
 .test-tmp/
 .tmp/
 logs/
+frontend/node_modules/
+frontend/dist/
+frontend/.tmp/
 
 # ---- 编辑器 / 系统 ----
 .vscode/
