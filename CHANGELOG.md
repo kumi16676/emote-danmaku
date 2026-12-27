@@ -3,6 +3,34 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [Unreleased]
+
+### 修复
+
+- `biliup` 投稿：注入可写 `TMP`/`TEMP`/`TMPDIR` 与 `cwd`、原始日志落盘、
+  渐进降并发/切备用线重试、`21566/412/601/-101` 立即熔断；不再把
+  `All files uploaded` 当作提交成功。
+- Cookie 直投：修正 UPOS 分片 `chunk=0..total-1` 与 `start/end/total` 参数，
+  支持 5 次指数退避重试、并发上传、进度回调、取消、JSON 分片断点续传、
+  会话失效自动重建、封面/水印透传与默认 `certifi` TLS。
+- 投稿逻辑：`write_marker` 合并多天已投记录；`scheduleDays=0` / `coverAt=0`
+  不再被默认值吞掉；过期 `dtime` 回退立即发布；`_带表情` 视频正确命中原始
+  封面；排序键对齐；`keepVideo` 落地 `keep` / `move_done` / `delete`。
+- 自动补表情：新增统一 `http.py` 与 `EmoteResolver`（L0 本地 → L1a 直播间 →
+  L1b 主站面板 → L1c 公开包 → L2 bem → 可选 L3 raw harvest）；`bem` 错误不再
+  被静默吞掉，下载优先静态图；`xmlfile` 支持 `info[0][13]` 大表情；`cli`
+  正确读取 `config.local.json` 并支持带空格表情名；`library` 补全线程锁。
+- 核心库清理：`__init__` 懒加载并统一版本号；`ProgressEvent` 回调协议；
+  `ass.py` 支持 `unknown=drop`、统计 `errors`、跨平台字体目录；清理
+  `sync_login.py` 未使用的 SSL 函数并复用 `http.py`；`shift_xml.py` 与
+  `xmlfile.py` 共享 XML 正则。
+
+### 配置
+
+- `config.json` 增加 `schemaVersion: 2`、`enable_raw_harvest: false`，
+  并修正示例 `tags` 重复词。
+- 文档同步：区分代码缺省与模板默认值、补齐 `--mode split` 与 9 项菜单。
+
 ## [1.1.0] - 2026-10-28
 
 ### 新增

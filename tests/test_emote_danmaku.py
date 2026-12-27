@@ -829,5 +829,153 @@ class TestEmoteResolver(TempDirTest):
         self.assertIsNotNone(lib.find("[妙啊]"))
 
 
+# --------------------------------------------------------------------------
+# FIX-05: ass cleanup / progress protocol / lazy package
+# --------------------------------------------------------------------------
+
+class TestAssCleanup(TempDirTest):
+    def test_side_bearing_default_is_zero(self):
+        self.assertEqual(RenderOptions().side_bearing, 0.0)
+
+    def test_unknown_drop_removes_tokens(self):
+        lib = make_library(self.tmp)
+        opts = RenderOptions(unknown="drop")
+
+        doc = AssDocument.parse(ass_with([
+            r"Dialogue: 0,0:00:01.00,0:00:09.00,R2L,,0,0,0,,"
+            r"{\move(2000,0,-100,0)}前[不存在]后"]))
+        doc, stats = transform(doc, lib, METRICS, opts)
+        self.assertNotIn("[不存在]", doc.events[0].text)
+        self.assertIn("前", doc.events[0].text)
+        self.assertIn("后", doc.events[0].text)
+        self.assertEqual(stats.missing.get("[不存在]"), 1)
+
+        doc2 = AssDocument.parse(ass_with([
+            r"Dialogue: 0,0:00:01.00,0:00:09.00,R2L,,0,0,0,,"
+            r"{\move(2000,0,-100,0)}[不存在]"]))
+        doc2, _ = transform(doc2, lib, METRICS, opts)
+        self.assertNotIn("[不存在]", doc2.events[0].text)
+
+    def test_unknown_drop_mixed_with_known(self):
+        lib = make_library(self.tmp)
+        doc = AssDocument.parse(ass_with([
+            r"Dialogue: 0,0:00:01.00,0:00:09.00,R2L,,0,0,0,,"
+            r"{\move(2000,0,-100,0)}[妙啊][不存在]"]))
+        doc, stats = transform(doc, lib, METRICS, RenderOptions(unknown="drop"))
+        self.assertEqual(stats.emotes, 1)
+        self.assertNotIn("[不存在]", doc.events[0].text)
+
+    def test_transform_exception_is_counted(self):
+        class BoomLib:
+            def find(self, code):
+                raise RuntimeError("boom")
+
+        doc = AssDocument.parse(ass_with([
+            r"Dialogue: 0,0:00:01.00,0:00:09.00,R2L,,0,0,0,,"
+            r"{\move(2000,0,-100,0)}[妙啊]"]))
+        doc, stats = transform(doc, BoomLib(), METRICS, RenderOptions())
+        self.assertEqual(stats.errors, 1)
+        self.assertEqual(len(doc.events), 1)
+
+    def test_text_metrics_platform_dirs(self):
+        from emote_danmaku import ass as ass_mod
+        explicit = TextMetrics(self.tmp)
+        self.assertEqual(explicit.font_dirs, [self.tmp])
+        self.assertEqual(explicit.font_dir, self.tmp)
+        with unittest.mock.patch.object(ass_mod.sys, "platform", "linux"):
+            linux = TextMetrics()
+            self.assertTrue(any("fonts" in str(p).lower()
+                                for p in linux.font_dirs))
+        with unittest.mock.patch.object(ass_mod.sys, "platform", "darwin"):
+            mac = TextMetrics()
+            self.assertTrue(any("Fonts" in str(p) for p in mac.font_dirs))
+
+
+class TestProgressProtocol(TempDirTest):
+    def test_progress_event_fields(self):
+        from emote_danmaku.progress import ProgressEvent
+        ev = ProgressEvent(stage="burn", current=5, total=10, speed=2.0,
+                           eta=2.5, message="")
+        self.assertEqual(ev.stage, "burn")
+        self.assertEqual(ev.current, 5)
+        self.assertEqual(ev.total, 10)
+        self.assertEqual(ev.speed, 2.0)
+        self.assertEqual(ev.eta, 2.5)
+        self.assertEqual(ev.message, "")
+        self.assertAlmostEqual(ev.percent, 50.0)
+
+    def test_run_ffmpeg_progress_emits_events(self):
+        from emote_danmaku.progress import ProgressEvent, run_ffmpeg_progress
+        code = (
+            "import sys\n"
+            "print('Duration: 00:00:10.00', file=sys.stderr)\n"
+            "print('frame=1 time=00:00:05.00', file=sys.stderr)\n"
+            "sys.stderr.flush()\n"
+        )
+        events = []
+        rc, _tail = run_ffmpeg_progress(
+            [sys.executable, "-c", code], stage="压制",
+            on_progress=events.append)
+        self.assertEqual(rc, 0)
+        self.assertTrue(events)
+        self.assertTrue(all(isinstance(e, ProgressEvent) for e in events))
+        self.assertTrue(any(e.current == 5.0 and e.total == 10.0
+                            for e in events))
+        self.assertEqual(events[-1].message, "done")
+
+    def test_callback_mode_does_not_write_stdout(self):
+        import io
+        from emote_danmaku import progress
+        code = ("import sys; print('Duration: 00:00:01.00', file=sys.stderr); "
+                "print('time=00:00:00.50', file=sys.stderr)")
+        events = []
+        buf = io.StringIO()
+        with unittest.mock.patch.object(progress.sys, "stdout", buf):
+            rc = progress.run_with_progress(
+                [sys.executable, "-c", code], label="压制",
+                on_progress=events.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(buf.getvalue(), "")
+        self.assertTrue(events)
+
+
+class TestPackageVersionAndLazy(TempDirTest):
+    def test_version_matches_pyproject(self):
+        import emote_danmaku
+        text = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.M)
+        self.assertIsNotNone(m)
+        self.assertEqual(emote_danmaku.__version__, m.group(1))
+
+    def test_lazy_exports(self):
+        import emote_danmaku
+        self.assertIs(emote_danmaku.AssDocument, AssDocument)
+        self.assertIs(emote_danmaku.EmoteLibrary, EmoteLibrary)
+
+    def test_upload_import_works_without_pil(self):
+        import subprocess
+        code = ("import sys; sys.modules['PIL'] = None; "
+                "import emote_danmaku.upload as U; print(U.DONE_MARKER)")
+        proc = subprocess.run([sys.executable, "-c", code], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(".biliup_done", proc.stdout)
+
+    def test_dynamic_import_hacks_removed(self):
+        for name in ("auto_upload.py", "emote_danmaku/upload.py"):
+            src = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn("spec_from_file_location", src, name)
+            self.assertNotIn("_ed_cookie_upload", src, name)
+
+
+class TestConfigTemplate(unittest.TestCase):
+    def test_schema_and_clean_tags(self):
+        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        self.assertEqual(cfg.get("schemaVersion"), 2)
+        self.assertIs(cfg.get("enable_raw_harvest"), False)
+        tags = cfg["upload"]["tags"].split(",")
+        self.assertEqual(tags.count("示例主播"), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

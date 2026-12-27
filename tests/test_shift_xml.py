@@ -9,6 +9,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import shift_xml as S
+from emote_danmaku import xmlfile as X
 
 SAMPLE = """<?xml version="1.0" encoding="utf-8"?>
 <i>
@@ -106,6 +107,18 @@ class TestFormatTime(unittest.TestCase):
         self.assertEqual(S.format_time(90), "1:30")
         self.assertEqual(S.format_time(3661), "1:01:01")
         self.assertEqual(S.format_time(-90), "-1:30")
+
+
+class TestSharedRegexes(unittest.TestCase):
+    def test_shared_with_xmlfile(self):
+        self.assertIs(S.INVALID_XML, X.INVALID_XML)
+        self.assertIs(S.ELEMENT_RE, X.ELEMENT_RE)
+        self.assertIs(S.P_ATTR_RE, X.P_ATTR_RE)
+        self.assertIs(S.TS_ATTR_RE, X.TS_ATTR_RE)
+
+    def test_is_bottom_only_mode_4(self):
+        self.assertTrue(X.Danmaku(0, 4, 25, 0, "", "").is_bottom)
+        self.assertFalse(X.Danmaku(0, 5, 25, 0, "", "").is_bottom)
 
 
 if __name__ == "__main__":

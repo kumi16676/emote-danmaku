@@ -76,27 +76,11 @@ ROOT = _find_project_root()
 sys.path.insert(0, str(ROOT))
 
 
-def _load_upload_module():
-    """Import ``emote_danmaku.upload`` without triggering the package ``__init__``.
-
-    投稿只依赖标准库，但 ``emote_danmaku/__init__.py`` 会连带导入 ``ass.py``，
-    而那个模块需要 Pillow。把 upload.py 当作独立模块加载，就避开了这条依赖链，
-    投稿脚本可以跑在没装 Pillow 的 Python 上。
-    """
-    import importlib.util
-
-    path = ROOT / "emote_danmaku" / "upload.py"
-    spec = importlib.util.spec_from_file_location("_ed_upload", path)
-    module = importlib.util.module_from_spec(spec)
-    # dataclasses 需要通过 sys.modules 查回模块命名空间，先注册再执行
-    sys.modules["_ed_upload"] = module
-    spec.loader.exec_module(module)          # type: ignore[union-attr]
-    return module
-
-
 try:
-    _upload = _load_upload_module()
-except FileNotFoundError:
+    # ``emote_danmaku/__init__.py`` is lazy, so importing upload does not pull
+    # in Pillow; auto_upload still runs on a stdlib-only Python.
+    from emote_danmaku import upload as _upload
+except ImportError:
     sys.stderr.write(
         f"错误：找不到项目文件 {ROOT / 'emote_danmaku' / 'upload.py'}\n\n"
         "这个脚本需要在项目目录里运行，不能单独复制到录播文件夹。\n"

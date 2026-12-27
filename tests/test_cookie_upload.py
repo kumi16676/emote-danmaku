@@ -1,6 +1,5 @@
 """Cookie 直投的测试（不联网，只测逻辑）。"""
 import base64
-import importlib.util
 import json
 import re
 import shutil
@@ -410,20 +409,7 @@ class TestUploadByCookieIntegration(TempDir):
         cfg = {"cookie": "SESSDATA=x; bili_jct=y",
                "upload": {"method": "cookie", "enabled": True}}
         opts = U.UploadOptions.from_config({"upload": opts_kw or {}})
-        spec = importlib.util.spec_from_file_location(
-            "_ed_cookie_upload", ROOT / "emote_danmaku" / "cookie_upload.py")
-
-        class Loader:
-            def create_module(self, spec):
-                return None
-
-            def exec_module(self, module):
-                for k, v in attrs.items():
-                    setattr(module, k, v)
-
-        spec.loader = Loader()
-        with mock.patch("importlib.util.spec_from_file_location",
-                        return_value=spec):
+        with mock.patch.multiple(CU, **attrs):
             return U.upload_by_cookie(
                 self.tmp, cfg, [video], opts, "标题", cover, None,
                 log=lambda *_: None)

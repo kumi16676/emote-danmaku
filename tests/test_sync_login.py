@@ -108,5 +108,15 @@ class TestVerifyCookieEmpty(unittest.TestCase):
         self.assertEqual(why, "没有 cookie")
 
 
+class TestSharedSslHelpers(unittest.TestCase):
+    def test_unused_ssl_context_removed(self):
+        self.assertFalse(hasattr(S, "_ssl_context"))
+
+    def test_unverified_context_delegates_to_http(self):
+        import inspect
+        src = inspect.getsource(S._unverified_context)
+        self.assertIn("ed_http.ssl_context(True)", src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

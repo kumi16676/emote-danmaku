@@ -30,33 +30,20 @@ import re
 import sys
 from pathlib import Path
 
-#: 带 ``p`` 属性的元素；p 的第一段是秒级时间，第五段是毫秒时间戳
-TIMED_TAGS = ("d",)
+ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-#: 用 ``ts`` 属性记录时间的元素（礼物 / 舰长 / SC）。录播姬对这三类不用 p。
-TS_TAGS = ("gift", "guard", "sc")
-
-#: 所有需要改时间的元素
-ALL_TAGS = TIMED_TAGS + TS_TAGS
-
-#: 匹配一个完整的元素：``<d ... p="..." ...>正文</d>``（自闭合也支持）。
-#: 删除时必须吃掉整个元素，只删开头标签会留下残片，把 XML 弄坏。
-#: 两个分支都要捕获 attrs —— 礼物是自闭合的 ``<gift ... />``，漏了就拿不到 ts。
-ELEMENT_RE = re.compile(
-    r'<(?P<tag>' + "|".join(ALL_TAGS) + r')\b(?P<attrs>[^>]*?)>'
-    r'(?P<body>.*?)</(?P=tag)>'
-    r'|<(?P<self>' + "|".join(ALL_TAGS) + r')\b(?P<self_attrs>[^>]*?)/>',
-    re.S,
+# 与 xmlfile.py 共享 INVALID_XML 和标签正则，避免两处口径漂移。
+from emote_danmaku.xmlfile import (  # noqa: E402
+    ALL_TAGS,
+    ELEMENT_RE,
+    INVALID_XML,
+    P_ATTR_RE,
+    TIMED_TAGS,
+    TS_ATTR_RE,
+    TS_TAGS,
 )
-
-#: 元素内部的 p 属性（普通弹幕）
-P_ATTR_RE = re.compile(r'\bp="(?P<p>[^"]*)"', re.S)
-
-#: 元素内部的 ts 属性（礼物 / 舰长 / SC）
-TS_ATTR_RE = re.compile(r'\bts="(?P<ts>[^"]*)"', re.S)
-
-#: XML 1.0 不允许的控制字符，录播姬偶尔会写进来
-INVALID_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufeff\ufffe\uffff]")
 
 
 def parse_time(text: str) -> float:
@@ -296,7 +283,6 @@ def _normalise_argv(argv: list[str]) -> list[str]:
     """
     out: list[str] = []
     i = 0
-    value_opts = {"--offset", "--crop"}
     while i < len(argv):
         token = argv[i]
         if token in ("--offset",) and i + 1 < len(argv):

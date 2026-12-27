@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import sys
 from pathlib import Path
 
 from PIL import ImageFont
@@ -71,25 +72,72 @@ class TextMetrics:
     }
 
     def __init__(self, font_dir: str | Path | None = None):
-        self.font_dir = Path(font_dir) if font_dir else Path("C:/Windows/Fonts")
+        if font_dir:
+            dirs = [Path(font_dir)]
+        elif sys.platform.startswith("win"):
+            dirs = [Path("C:/Windows/Fonts")]
+        elif sys.platform == "darwin":
+            dirs = [
+                Path("/System/Library/Fonts"),
+                Path("/Library/Fonts"),
+                Path.home() / "Library" / "Fonts",
+            ]
+        else:
+            dirs = [
+                Path("/usr/share/fonts"),
+                Path("/usr/local/share/fonts"),
+                Path.home() / ".fonts",
+                Path.home() / ".local" / "share" / "fonts",
+            ]
+        self.font_dirs = dirs
+        self.font_dir = dirs[0]          # backwards-compatible single dir
         self._cache: dict[tuple[str, int], object] = {}
+        self._font_index: dict[str, Path] | None = None
+
+    def _names(self, name: str) -> list[str]:
+        key = (name or "").strip().casefold()
+        names = list(self._ALIASES.get(key, ()))
+        if name:
+            names.append(f"{name}.ttf")
+            names.append(f"{name}.ttc")
+        names += ["msyh.ttc", "arial.ttf"]
+        return names
 
     def _candidates(self, name: str) -> list[Path]:
-        key = (name or "").strip().casefold()
-        out = [self.font_dir / n for n in self._ALIASES.get(key, ())]
-        if name:
-            out.append(self.font_dir / f"{name}.ttf")
-            out.append(self.font_dir / f"{name}.ttc")
-        out.append(self.font_dir / "msyh.ttc")
-        out.append(self.font_dir / "arial.ttf")
+        names = self._names(name)
+        out: list[Path] = []
+        for directory in self.font_dirs:
+            out.extend(directory / n for n in names)
         return out
+
+    def _recursive_font(self, name: str) -> Path | None:
+        """Find a font inside sub-directories (Linux/macOS font layouts)."""
+        if self._font_index is None:
+            index: dict[str, Path] = {}
+            for directory in self.font_dirs:
+                if not directory.is_dir():
+                    continue
+                try:
+                    for p in directory.rglob("*"):
+                        if p.is_file() and p.suffix.lower() in (
+                                ".ttf", ".ttc", ".otf"):
+                            index.setdefault(p.name.casefold(), p)
+                except OSError:
+                    continue
+            self._font_index = index
+        for n in self._names(name):
+            found = self._font_index.get(n.casefold())
+            if found is not None:
+                return found
+        return None
 
     def font(self, name: str, size: int):
         key = ((name or "").casefold(), int(size))
         cached = self._cache.get(key)
         if cached is not None:
             return cached
-        for path in self._candidates(name):
+        candidates = self._candidates(name)
+        for path in candidates:
             if not path.exists():
                 continue
             try:
@@ -98,6 +146,14 @@ class TextMetrics:
                 return f
             except Exception:
                 continue
+        fallback = self._recursive_font(name)
+        if fallback is not None:
+            try:
+                f = ImageFont.truetype(str(fallback), max(1, int(size)))
+                self._cache[key] = f
+                return f
+            except Exception:
+                pass
         f = ImageFont.load_default()
         self._cache[key] = f
         return f
@@ -336,15 +392,11 @@ class RenderOptions:
     max_emote_px: int = 400
     #: Pull each emote left by this fraction of the font size to cancel the
     #: preceding glyph's right side bearing, so the picture touches the word.
-    side_bearing: float = 0.28
+    side_bearing: float = 0.0
     #: Shrink the invisible placeholder by this fraction of the font size.  A
     #: placeholder exactly as wide as the picture still leaves a hair of space
     #: after it, because libass rounds the advance up.
     slot_trim: float = 0.0
-
-    def emote_height(self, font_size: int) -> int:
-        h = int(round(font_size * self.height_ratio))
-        return max(self.min_emote_px, min(self.max_emote_px, h))
 
     def emote_height(self, font_size: int) -> int:
         h = int(round(font_size * self.height_ratio))
@@ -358,6 +410,7 @@ class TransformStats:
     layers: int = 0
     missing: dict[str, int] = dataclasses.field(default_factory=dict)
     replaced: dict[str, int] = dataclasses.field(default_factory=dict)
+    errors: int = 0
 
     @property
     def missing_total(self) -> int:
@@ -384,6 +437,7 @@ def transform(doc: AssDocument, library, metrics: TextMetrics,
         try:
             kept.extend(_transform_event(ev, doc, library, metrics, opts, stats, added))
         except Exception:
+            stats.errors += 1
             kept.append(ev)
     doc.events = kept + added
     return doc, stats
@@ -438,6 +492,10 @@ def _transform_event(ev: Event, doc: AssDocument, library, metrics: TextMetrics,
         else:
             stats.replaced[token] = stats.replaced.get(token, 0) + 1
     if not any(t[3] for t in tokens):
+        if opts.unknown == "drop" and tokens:
+            new_body = TOKEN_RE.sub("", body)
+            if new_body != body:
+                ev.text = tags + new_body
         return [ev]
 
     token_iter = iter(tokens)
@@ -469,11 +527,12 @@ def _transform_event(ev: Event, doc: AssDocument, library, metrics: TextMetrics,
     slots: list[_Slot] = []
     for li, pieces in enumerate(lines):
         for kind, value, entry in pieces:
-            if kind != "emote":
+            if kind != "emote" or entry is None:
                 continue
             try:
                 _vector(library, entry, emote_h, opts)
             except Exception:
+                stats.errors += 1
                 stats.missing[value] = stats.missing.get(value, 0) + 1
                 continue
             slots.append(_Slot(line=li, x=0.0, width=0.0, height=emote_h,
@@ -519,6 +578,8 @@ def _transform_event(ev: Event, doc: AssDocument, library, metrics: TextMetrics,
                 written_text += value
                 continue
             if slot_idx >= len(slots) or slots[slot_idx].entry is not entry:
+                if entry is None and opts.unknown == "drop":
+                    continue
                 out.append(value)
                 cursor += metrics.width(value, fontname, fs)
                 tail_text += value
@@ -529,6 +590,7 @@ def _transform_event(ev: Event, doc: AssDocument, library, metrics: TextMetrics,
             try:
                 vec = _vector(library, slot.entry, slot.height, opts)
             except Exception:
+                stats.errors += 1
                 out.append(value)
                 cursor += metrics.width(value, fontname, fs)
                 tail_text += value

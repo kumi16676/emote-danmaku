@@ -28,6 +28,19 @@ INVALID_XML = re.compile(
     "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ufeff\ufffe\uffff]"
 )
 
+#: 录播姬 XML 元素/属性正则（shift_xml.py 共用）
+TIMED_TAGS = ("d",)
+TS_TAGS = ("gift", "guard", "sc")
+ALL_TAGS = TIMED_TAGS + TS_TAGS
+ELEMENT_RE = re.compile(
+    r'<(?P<tag>' + "|".join(ALL_TAGS) + r')\b(?P<attrs>[^>]*?)>'
+    r'(?P<body>.*?)</(?P=tag)>'
+    r'|<(?P<self>' + "|".join(ALL_TAGS) + r')\b(?P<self_attrs>[^>]*?)/>',
+    re.S,
+)
+P_ATTR_RE = re.compile(r'\bp="(?P<p>[^"]*)"', re.S)
+TS_ATTR_RE = re.compile(r'\bts="(?P<ts>[^"]*)"', re.S)
+
 
 @dataclasses.dataclass
 class Danmaku:
@@ -48,7 +61,7 @@ class Danmaku:
 
     @property
     def is_bottom(self) -> bool:
-        return self.mode == 4 and self.mode != 5
+        return self.mode == 4
 
     def tokens(self) -> list[str]:
         return re.findall(r"\[[^\[\]\n]{1,40}\]", self.text)

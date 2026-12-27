@@ -354,13 +354,20 @@ python auto_pipeline.py run "D:/录播/xxx.xml" -o "D:/out/xxx.mp4"
 双击 `一键出片.bat`，或把 `.xml` / `.flv` 拖到它上面。
 
 ```
-[1] 更新本直播间表情包     [2] 只生成 ASS 不压制
-[3] 打开表情库文件夹       [4] 编辑 config.json
-[5] 重新扫描表情库         [6] 切换编码器（GPU / CPU）
+[1] 更新本直播间表情包（需在 config.json 填 cookie）
+[2] 只生成 ASS 字幕（不压制视频）
+[3] 打开表情库目录
+[4] 编辑配置文件 config.json
+[5] 重新扫描表情库（把新丢进去的图片登记进来）
+[6] 切换编码器（显卡加速 / CPU）
+[7] 补齐缺失表情（自动从 B 站下载）
+[8] 投稿切分设置（B 站 16GB 上限，--mode split）
+[9] 弹幕时间偏移（调整 xml 时间戳）
 [0] 退出
 ```
 
-配置全部在 `config.json` 里，带 `_` 前缀的键是注释。详见 [批处理使用说明.md](批处理使用说明.md)。
+配置全部在 `config.json` 里，带 `_` 前缀的键是注释。`run_from_config.py --mode` 支持
+`burn / ass / fetch / report / scan / encoder / split`。详见 [批处理使用说明.md](批处理使用说明.md)。
 
 ---
 
@@ -382,7 +389,7 @@ convert <danmaku.ass> [-o 输出.ass]
         [--max-colors 10]        矢量化色数上限（越小 ASS 越小）
         [--tolerance 0.5]        轮廓简化容差
         [--unknown text|drop]    没收录的表情：保留文字 / 丢掉
-        [--font-dir DIR]         字体目录（默认 C:\Windows\Fonts）
+        [--font-dir DIR]         字体目录（默认按系统自动探测）
 
 preview <danmaku.ass> [-o 图片] [--at 秒]
 burn    <视频> <danmaku.ass> [-o 输出] [--crf 23] [--preset medium] [--extra "..."]

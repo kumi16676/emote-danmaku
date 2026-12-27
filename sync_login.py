@@ -28,6 +28,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+from emote_danmaku import http as ed_http  # noqa: E402
+
 # 注意：这里绝对不能调用 sys.stdout.reconfigure(encoding="utf-8")。
 # 实测它会让之后 urllib 的 SSL 校验失败（CERTIFICATE_VERIFY_FAILED），
 # 即使显式传了 certifi 的 context 也一样。原因不明但可稳定复现。
@@ -80,90 +82,16 @@ def write_bem_cookie(cookie: str) -> Path:
     return p
 
 
-def _ssl_context():
-    """返回一个证书可用的 SSL context。
-
-    优先用 certifi 的证书包：Windows 上 Python 的 openssl 默认路径
-    （``C:\\Program Files\\Common Files\\SSL\\cert.pem``）经常不存在，
-    直接用 urlopen 会报 CERTIFICATE_VERIFY_FAILED。
-    """
-    import ssl
-
-    # 环境变量会覆盖 certifi，先清掉再建 context
-    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-                "CURL_CA_BUNDLE"):
-        os.environ.pop(key, None)
-
-    try:
-        import certifi
-        ctx = ssl.create_default_context(cafile=certifi.where())
-    except Exception:  # noqa: BLE001 certifi 不可用就退回默认
-        ctx = ssl.create_default_context()
-
-    # 兜底：把系统常见证书位置也加进来
-    for extra in (r"C:\Program Files\\Common Files\\SSL\cert.pem",
-                  r"C:\Program Files\\Git\\mingw64\\ssl\\certs\\ca-bundle.crt"):
-        if os.path.isfile(extra):
-            try:
-                ctx.load_verify_locations(extra)
-            except Exception:  # noqa: BLE001
-                pass
-    return ctx
-
-
 def _install_ssl_opener() -> None:
-    """把可用证书装进 urllib 的全局 opener。
-
-    坑点：``ssl.create_default_context(cafile=...)`` 在证书文件读不到时会
-    **静默返回 0 证书的 context**，不报错，然后所有 HTTPS 请求都
-    CERTIFICATE_VERIFY_FAILED。所以这里必须校验证书数，逐个源尝试。
-    """
-    import ssl
-
-    for key in ("SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
-                "CURL_CA_BUNDLE"):
-        os.environ.pop(key, None)
-
-    candidates: list[str] = []
-    try:
-        import certifi
-        candidates.append(certifi.where())
-    except Exception:  # noqa: BLE001
-        pass
-    candidates += [
-        r"C:\Program Files\Common Files\SSL\cert.pem",
-        r"C:\Program Files\Git\mingw64\ssl\certs\ca-bundle.crt",
-        r"C:\Program Files\Git\usr\ssl\certs\ca-bundle.crt",
-    ]
-
-    ctx = None
-    for cafile in candidates:
-        if not cafile or not os.path.isfile(cafile):
-            continue
-        try:
-            trial = ssl.create_default_context(cafile=cafile)
-        except Exception:  # noqa: BLE001
-            continue
-        if trial.get_ca_certs():      # 真的加载到证书才算数
-            ctx = trial
-            break
-
-    if ctx is None:
-        # 最后退回系统默认；即使为 0 也只能这样了
-        ctx = ssl.create_default_context()
-
+    """把共享 http.py 的可用证书装进 urllib 的全局 opener。"""
+    ctx = ed_http.ssl_context(False)
     urllib.request.install_opener(
         urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)))
 
 
 def _unverified_context():
     """不校验证书的 SSL context（只用于读登录态的轻量请求）。"""
-    import ssl
-
-    ctx = ssl.create_default_context()
-    ctx.check_hostname = False
-    ctx.verify_mode = ssl.CERT_NONE
-    return ctx
+    return ed_http.ssl_context(True)
 
 
 def verify_cookie(cookie: str, timeout: float = 30.0) -> tuple[bool, str, str]:

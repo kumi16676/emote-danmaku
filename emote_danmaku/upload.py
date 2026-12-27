@@ -26,7 +26,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1312,12 +1311,7 @@ def upload_by_cookie(folder: Path, cfg: dict, videos: list[Path],
 
     走 UPOS 链路：preupload → 分片上传 → 合并 → 提交稿件。
     """
-    import importlib.util as _ilu
-    _cu_path = Path(__file__).resolve().parent / "cookie_upload.py"
-    _spec = _ilu.spec_from_file_location("_ed_cookie_upload", _cu_path)
-    cu = _ilu.module_from_spec(_spec)
-    sys.modules["_ed_cookie_upload"] = cu
-    _spec.loader.exec_module(cu)
+    from . import cookie_upload as cu
 
     cookie = _resolve_cookie_text(cfg)
     if not cookie:
